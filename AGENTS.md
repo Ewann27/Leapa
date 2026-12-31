@@ -128,6 +128,41 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   DIRECT dependency. `DeviceWatcher` inits COM (MTA) itself and balances `CoUninitialize` on
   drop (discover runs its own init/uninit pair; don't assume COM stays up).
 
+## CRITICAL process-loopback invariants (Slice 2b, verified on AMD RX 9060 XT / Win10 19045)
+
+- Activation: `ActivateAudioInterfaceAsync(VIRTUAL_AUDIO_DEVICE_PROCESS_LOOPBACK, &IAudioClient::IID, Some(&prop), &handler)`
+  with `AUDIOCLIENT_PROCESS_LOOPBACK_PARAMS { TargetProcessId, ProcessLoopbackMode = INCLUDE|EXCLUDE_TARGET_PROCESS_TREE }`.
+  The handler is `#[implement(IActivateAudioInterfaceCompletionHandler)]` (agile by default in
+  `windows-implement` 0.101 — the callback fires on a WASAPI worker thread); wait on a
+  `(Mutex<bool>, Condvar)` with a 5 s timeout, then `IActivateAudioInterfaceAsyncOperation::GetActivateResult`.
+- **The activation `PROPVARIANT` must be a hand-built `VT_BLOB`.** `InitPropVariantFromBuffer`
+  produces `VT_VECTOR|VT_UI1` (0x1011), which the API rejects with `E_INVALIDARG` (0x80070057).
+- **Wrap that `PROPVARIANT` in `ManuallyDrop`.** `windows` 0.101 implements `Drop for PROPVARIANT`
+  as `PropVariantClear`, which `CoTaskMemFree`s `blob.pBlobData`. Our blob points at the stack
+  `AUDIOCLIENT_ACTIVATION_PARAMS`, so a normal drop corrupts the heap → `STATUS_HEAP_CORRUPTION`
+  (0xC0000374) right after activation. The API deep-copies the params; nothing to clear.
+- `IAudioClient::Initialize` on the virtual loopback device: `AUDCLNT_SHAREMODE_SHARED`, flags
+  `LOOPBACK | EVENTCALLBACK | AUTOCONVERTPCM | SRC_DEFAULT_QUALITY`, `hnsBufferDuration = 0`,
+  canonical `WAVEFORMATEX` (tag 3 IEEE float, 2 ch, 48 kHz, 32-bit, cbSize 0), `None` session GUID.
+  NEVER call `GetMixFormat` / `IsFormatSupported` / `GetDevicePeriod` / `GetCurrentPadding` /
+  `GetBufferSize` on this client (`E_NOTIMPL`).
+- Packets are 10 ms, QPC-stamped, and arrive even during silence with
+  `AUDCLNT_BUFFERFLAGS_SILENT` (`data` must not be dereferenced; emit zeros). `timeline.rs`
+  slices them into 480-frame blocks on a QPC grid (`GAP_EPS_US` 1.5 ms absorbs jitter,
+  holes become silence, late audio is trimmed/dropped, silence blocks are synthesized after
+  `SILENCE_HOLD_US` 40 ms of quiet). Measured: 10 s tone = 1000 blocks / 480000 frames /
+  10.00 s QPC span / 0 gaps / 0 trims, amplitude/RMS match the source sine; EXCLUDE self with
+  a tone playing in self = 200 zero blocks (200 SILENT packets).
+- Mic capture (`MicCapture`) uses the same canonical format + `AUTOCONVERTPCM` on a real
+  capture endpoint (default `eCapture`/`eConsole` works). `AUDCLNT_E_DEVICE_IN_USE` (0x8889000A)
+  on `Initialize` maps to `AudioError::MicrophoneExclusiveMode`; gain 0.0–2.0 is applied in
+  float and passed through `soft_limit(_, 0.9)`; toggling off emits zeros on the same timeline.
+- `AudioSource: Send` needs `unsafe impl Send for CaptureStream` (WASAPI capture clients are
+  free-threaded MTA objects; created in an MTA `ComGuard`, which balances `CoUninitialize` on drop).
+- Probe CLI: `cargo run -p audio-engine --example audio_probe -- --tone` (self-contained: renders a
+  440 Hz sine in-process and captures it), `--tone --exclude 4` (Everything Else),
+  `--tone --exclude self --expect-silence`, `--mic --gain 100`, `--list`.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

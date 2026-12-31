@@ -4,6 +4,18 @@
 //! root-PID resolver for child-process trees, QPC gap filling and a soft-limiter,
 //! and a multi-track mixer. Canonical internal format is 48 kHz stereo float32.
 
+mod mic;
+mod process_loopback;
+mod stream;
+mod timeline;
+
+pub use mic::{
+    LIMITER_THRESHOLD, MAX_MIC_GAIN, MIN_MIC_GAIN, MicCapture, apply_gain, clamp_gain,
+    classify_mic_init_error,
+};
+pub use process_loopback::{LoopbackMode, ProcessLoopback};
+pub use timeline::{BLOCK_FRAMES, GAP_EPS_US, SILENCE_HOLD_US, Timeline, TimelineStats};
+
 use core_types::AudioConfig;
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,7 +33,10 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
 };
-use windows::core::{Interface, PCWSTR, implement};
+use windows::Win32::System::Threading::{
+    AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW,
+};
+use windows::core::{Interface, PCWSTR, implement, w};
 
 /// CLSID for the MMDeviceEnumerator COM coclass (not exposed as a const by
 /// `windows` 0.101): {BCDE0395-E52F-467C-8E3D-C4579291692E}.
@@ -40,6 +55,54 @@ pub enum AudioError {
     NoDevice,
     #[error("not implemented yet: {0}")]
     NotImplemented(&'static str),
+    /// `ActivateAudioInterfaceAsync` failed to start the activation (HRESULT).
+    #[error("audio activation failed (0x{0:08X})")]
+    Activation(i32),
+    /// The agile activation completion handler did not fire within 5 s.
+    #[error("audio activation timed out")]
+    ActivationTimeout,
+    /// A WASAPI call failed (HRESULT).
+    #[error("WASAPI call failed (0x{0:08X})")]
+    Wasapi(i32),
+    /// The microphone is held by another application in Exclusive Mode
+    /// (`AUDCLNT_E_DEVICE_IN_USE`). Warning, not fatal: the other tracks keep recording.
+    #[error(
+        "microphone is in Exclusive Mode in another application; close it or turn off exclusive control for this device"
+    )]
+    MicrophoneExclusiveMode,
+}
+
+impl AudioError {
+    /// True for the graceful Exclusive Mode warning on mic capture.
+    pub fn is_exclusive_mode_blocked(&self) -> bool {
+        matches!(self, AudioError::MicrophoneExclusiveMode)
+    }
+}
+
+/// RAII registration of the calling thread with the MMCSS "Pro Audio" task.
+/// Enter it at the top of a capture read thread; reverts on drop.
+pub struct ProAudio {
+    handle: HANDLE,
+}
+
+impl ProAudio {
+    /// Register the calling thread as MMCSS "Pro Audio". Returns `None` if the
+    /// service refused (the thread simply keeps normal priority).
+    pub fn enter() -> Option<Self> {
+        let mut task_index = 0u32;
+        match unsafe { AvSetMmThreadCharacteristicsW(w!("Pro Audio"), &mut task_index) } {
+            Ok(handle) if !handle.is_invalid() => Some(Self { handle }),
+            _ => None,
+        }
+    }
+}
+
+impl Drop for ProAudio {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = AvRevertMmThreadCharacteristics(self.handle);
+        }
+    }
 }
 
 /// Which sources to record.
