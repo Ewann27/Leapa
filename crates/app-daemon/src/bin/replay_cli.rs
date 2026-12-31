@@ -27,9 +27,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use capture_engine::{
-    AdapterLuidArg, BgraFrame, DxgiDuplication, resolution_preset, scale_bilinear, to_nv12,
-};
+use capture_engine::{AdapterLuidArg, DxgiDuplication, resolution_preset, to_nv12};
 use core_types::{BufferMode, EncoderConfig, Resolution, VideoCodec};
 use encoder_mft::H264SinkWriter;
 use os_win::{GpuVendor, enumerate_monitors};
@@ -213,22 +211,6 @@ fn timestamp_name() -> String {
     format!("leapa_replay_{secs}.mp4")
 }
 
-/// Convert a captured BGRA frame to NV12, scaling to `target` first when it
-/// differs from the frame's native size (the cursor is already composited at
-/// native resolution inside `DxgiDuplication::capture`).
-fn frame_to_nv12(f: &BgraFrame, target: Option<Resolution>) -> Vec<u8> {
-    let (sw, sh) = (f.size.width as usize, f.size.height as usize);
-    match target {
-        Some(t)
-            if (t.width as usize, t.height as usize) != (sw, sh) && t.width > 0 && t.height > 0 =>
-        {
-            let scaled = scale_bilinear(&f.data, sw, sh, t);
-            to_nv12(&scaled, t.width as usize, t.height as usize)
-        }
-        _ => to_nv12(&f.data, sw, sh),
-    }
-}
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args = match parse_args() {
         Ok(a) => a,
@@ -349,8 +331,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Bootstrap the first frame so a static desktop still yields a valid stream.
     let mut last_nv12: Option<Vec<u8>> = None;
     for _ in 0..120 {
-        if let Some(f) = dup.capture(50)? {
-            last_nv12 = Some(frame_to_nv12(&f, args.res));
+        let got = match args.res {
+            Some(t) => dup.capture_nv12(t, 50)?.map(|f| f.data),
+            None => dup
+                .capture(50)?
+                .map(|f| to_nv12(&f.data, f.size.width as usize, f.size.height as usize)),
+        };
+        if let Some(nv) = got {
+            last_nv12 = Some(nv);
             break;
         }
     }
@@ -387,8 +375,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let elapsed_us = t0.elapsed().as_micros() as i64;
         if elapsed_us >= frame_index * frame_dur_us {
             // Emit frame `frame_index`, sampling the latest desktop pixels.
-            if let Some(f) = dup.capture(0)? {
-                last_nv12 = Some(frame_to_nv12(&f, args.res));
+            let got: Option<Vec<u8>> = match args.res {
+                Some(t) => dup.capture_nv12(t, 0)?.map(|f| f.data),
+                None => dup
+                    .capture(0)?
+                    .map(|f| to_nv12(&f.data, f.size.width as usize, f.size.height as usize)),
+            };
+            if got.is_some() {
+                last_nv12 = got;
                 if !logged_cursor && let Some(pi) = dup.last_pointer_shape() {
                     println!(
                         "  (hardware cursor composited: {}x{} kind={} at {},{})",

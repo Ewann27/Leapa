@@ -81,6 +81,22 @@ have `LastPresentTime == 0` (no new desktop pixels). Therefore:
 Verified on real AMD RX 9060 XT / Win10 19045 hardware (a COLOR 32x32 shape was observed
 and composited via `SetCursorPos`; see `capture-engine/examples/cursor_probe.rs`).
 
+## CRITICAL GPU scaler notes (`capture-engine::capture_nv12`)
+
+Real-time scaled capture (e.g. 720p@60) MUST use the GPU `ID3D11VideoProcessor`
+(`DxgiDuplication::capture_nv12`), NOT CPU `scale_bilinear` — the CPU scaler is ~80 ms/frame
+on a Ryzen 5500 and caps at ~11 fps at 720p. Gotchas baked into the code:
+- `IDXGIOutput::GetDesc` is feature-gated behind `Win32_Graphics_Gdi` in `windows` 0.101 —
+  `capture-engine` must declare that feature or the crate won't build standalone.
+- The VideoProcessor reads the desktop via a `CopyResource` into our own BGRA texture
+  (`BIND_RENDER_TARGET`), then blts to an NV12 output texture at the target size, then
+  `CopyResource` to a `STAGING` NV12 texture. On the mapped staging buffer the **UV plane
+  starts at `RowPitch * height`** (not `width * height`); copy `width` bytes per row to
+  skip pitch padding.
+- The cursor is composited **in NV12 space after readback** (`composite_cursor_nv12`) so
+  only the already-scaled NV12 is ever read back — never native BGRA.
+Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 on the AMD box.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:
