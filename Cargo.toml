@@ -1,6 +1,70 @@
-[package]
-name = "leapa"
-version = "0.1.0"
-edition = "2024"
+# Leapa — Windows Instant Replay & Clipping app
+# Cargo workspace root. The native capture/encode orchestration lives in the
+# pure-Rust crates under `crates/`. The Tauri v2 shell (`src-tauri/`) is a
+# SEPARATE crate (not a workspace member) so the core engine `cargo check`s
+# without pulling WebView2 / Tauri bindings. See AGENTS.md.
 
-[dependencies]
+[workspace]
+resolver = "2"
+members = [
+    "crates/core-types",
+    "crates/os-win",
+    "crates/capture-engine",
+    "crates/audio-engine",
+    "crates/encoder-mft",
+    "crates/replay-buffer",
+    "crates/clip-processor",
+    "crates/overlay-win32",
+    "crates/app-daemon",
+]
+# src-tauri is intentionally excluded (standalone Tauri crate, built via `cargo tauri`).
+
+[workspace.package]
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.88"
+license      = "MIT OR Apache-2.0"
+publish      = false
+
+# Central pin table. Only the deps the scaffold actually compiles today are
+# active; the verified heavy/native pins live in the comment block below and are
+# uncommented per vertical slice (see AGENTS.md). Keeping unused entries out
+# here avoids cargo's "unused workspace dependency" warnings.
+[workspace.dependencies]
+# --- internal crates ---
+core-types = { path = "crates/core-types" }
+
+# --- light, always-on ---
+serde     = { version = "1.0", features = ["derive"] }
+thiserror = "2"
+
+# --- verified pins for slices (uncomment as they are wired in) ---
+# anyhow   = "1"
+# tracing  = "0.1"
+# tokio    = { version = "1.55", features = ["rt-multi-thread", "macros", "sync", "time"] }
+# os-win = { path = "crates/os-win" }
+# capture-engine = { path = "crates/capture-engine" }
+# audio-engine   = { path = "crates/audio-engine" }
+# encoder-mft    = { path = "crates/encoder-mft" }
+# replay-buffer  = { path = "crates/replay-buffer" }
+# clip-processor = { path = "crates/clip-processor" }
+# overlay-win32  = { path = "crates/overlay-win32" }
+# windows        = "0.101.0"
+# windows-core   = "0.101.0"
+# windows-capture = "2.1.0"
+# wasapi         = "0.29.0"
+# ffmpeg-sidecar = "2.7.1"
+# tauri                       = "2"
+# tauri-plugin-global-shortcut = "2"
+# tauri-plugin-store           = "2"
+# tauri-plugin-window-state    = "2"
+
+[profile.release]
+codegen-units = 1
+lto           = "fat"
+opt-level     = 3
+panic         = "abort"
+strip         = "symbols"
+
+[profile.dev]
+opt-level = 1

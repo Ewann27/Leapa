@@ -1,1 +1,23 @@
+# Rust
 /target
+**/target/
+*.rs.bk
+# Keep Cargo.lock for the app (binary) — it is committed.
+
+# Tauri / Node
+node_modules/
+ui/dist/
+ui/.vite/
+src-tauri/gen/
+*.local
+
+# App data / logs
+*.log
+logs/
+
+# Editors / OS
+.idea/
+.vscode/
+*.swp
+Thumbs.db
+.DS_Store

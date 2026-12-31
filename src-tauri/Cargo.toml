@@ -1,0 +1,29 @@
+# Standalone Tauri v2 shell — deliberately its OWN workspace so the core Rust
+# engine (`cargo check` at repo root) never pulls Tauri / WebView2.
+# Build with: `cargo tauri dev` / `cargo tauri build` (requires Node + WebView2).
+[workspace]
+
+[package]
+name = "leapa-shell"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+description = "Tauri shell exposing typed IPC to the Leapa engine."
+publish = false
+
+[lib]
+name = "leapa_shell_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-global-shortcut = "2"
+tauri-plugin-store = "2"
+tauri-plugin-window-state = { version = "2", features = [] }
+serde = { version = "1", features = ["derive"] }
+core-types = { path = "../crates/core-types" }
+app-daemon = { path = "../crates/app-daemon" }
+tokio = { version = "1", features = ["rt-multi-thread", "macros"] }

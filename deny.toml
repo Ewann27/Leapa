@@ -1,0 +1,43 @@
+# cargo-deny policy: license, advisories, bans.
+# Run: cargo deny check  (see .github/workflows/ci.yml)
+
+[graph]
+all-features = false
+
+[advisories]
+yanked-warn = "deny"
+unmaintained = "warn"
+ignore = []
+
+[licenses]
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "MPL-2.0",
+    "Unicode-3.0",
+]
+# FFmpeg sidecar is LGPL — see docs/RELEASE_AND_SIGNING.md for the compliance
+# obligation (dynamic linking + provide the sidecar binary / source offer).
+confidence-threshold = 0.9
+
+[bans]
+multiple-versions = "warn"
+highlight = "all"
+deny = [
+    # Never pull these — anti-cheat / injection risk or archived. See AGENTS.md.
+    { crate = "scrap" },
+    { crate = "scap" },
+    { crate = "win_desktop_duplication" },
+    { crate = "ffmpeg-next" },
+    { crate = "frida" },
+]
+
+[sources]
+unknown-registry = "deny"
+unknown-git      = "warn"
+allow-git = []

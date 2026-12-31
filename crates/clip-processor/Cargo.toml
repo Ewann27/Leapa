@@ -1,0 +1,16 @@
+[package]
+name = "clip-processor"
+description = "ffmpeg-sidecar post-processing: trim, crop, mute/mix export, Discord compress."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+core-types = { workspace = true }
+thiserror = { workspace = true }
+# tracing = { workspace = true }
+
+# Slice deps:
+# ffmpeg-sidecar = { workspace = true }
