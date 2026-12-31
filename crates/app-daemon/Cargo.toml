@@ -11,14 +11,27 @@ publish.workspace = true
 name = "leapa-daemon"
 path = "src/main.rs"
 
+[[bin]]
+name = "replay_cli"
+path = "src/bin/replay_cli.rs"
+
 [dependencies]
 core-types = { workspace = true }
+os-win = { workspace = true }
+capture-engine = { path = "../capture-engine" }
+encoder-mft = { path = "../encoder-mft" }
+replay-buffer = { path = "../replay-buffer" }
+thiserror = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_System_Console",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
 # Slice deps (wired as the pipeline is built out):
-# os-win = { workspace = true }
-# capture-engine = { workspace = true }
 # audio-engine = { workspace = true }
-# encoder-mft = { workspace = true }
-# replay-buffer = { workspace = true }
 # clip-processor = { workspace = true }
 # overlay-win32 = { workspace = true }
 # tokio = { workspace = true }

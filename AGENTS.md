@@ -58,6 +58,15 @@ recording is possible**. This was verified on real AMD RX 9060 XT / Win10 19045 
 `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS` must also stay set so MF prefers the hardware
 encoder. Any refactor that drops `MF_LOW_LATENCY` will silently break encoding at runtime.
 
+## CRITICAL segment invariant — never `Finalize` an empty sink
+
+A segment is one MF Sink Writer session. **Calling `finish()`/`Finalize()` on a session
+that received zero samples fails with `0xC00D4A44`** ("no samples were processed by the
+sink"). The rolling driver (`replay_cli`) therefore must only close a segment that holds
+`> 0` frames and must *discard* (drop, not finalize) a freshly-reopened segment that never
+received a frame — e.g. right after a GOP rotation or a save fired before the next frame.
+Verified on real AMD RX 9060 XT / Win10 19045 hardware.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

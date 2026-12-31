@@ -18,7 +18,13 @@ checksum = "50728490b66730cd4c31f60e94bcc7e28cbbecd088a0896fa4356eae549dbcaf"
 name = "app-daemon"
 version = "0.1.0"
 dependencies = [
+ "capture-engine",
  "core-types",
+ "encoder-mft",
+ "os-win",
+ "replay-buffer",
+ "thiserror",
+ "windows",
 ]
 
 [[package]]
