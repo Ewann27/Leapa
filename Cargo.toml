@@ -35,8 +35,10 @@ publish      = false
 core-types = { path = "crates/core-types" }
 
 # --- light, always-on ---
-serde     = { version = "1.0", features = ["derive"] }
-thiserror = "2"
+serde        = { version = "1.0", features = ["derive"] }
+serde_json   = "1"
+thiserror    = "2"
+windows-numerics = "0.101.0"
 
 # --- native OS (os-win slice 1) ---
 windows = "0.101.0"

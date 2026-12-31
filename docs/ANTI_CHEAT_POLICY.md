@@ -38,6 +38,13 @@ Mitigations in Leapa:
   during fullscreen gameplay, uses a non-excluded layered window (we do NOT set
   `WDA_EXCLUDEFROMCAPTURE` because that itself is a detection signal), and can pause
   capture on demand.
+- Overlay HUD windows (`overlay-win32`) are raw Win32 layered popups created with
+  `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP`
+  (`SetWindowDisplayAffinity` is never called). They never take focus from the game;
+  the toast is permanently click-through (`WS_EX_TRANSPARENT`), and the interactive
+  toast position picker strips `WS_EX_TRANSPARENT` only while the user is placing the
+  toast, restoring click-through immediately on confirm/cancel. Input is read with
+  `GetCursorPos` / `GetAsyncKeyState`; the app never synthesizes input.
 - Users are shown which titles are at-risk; Leapa never claims guaranteed invisibility.
 
 ## Windows Security / Defender

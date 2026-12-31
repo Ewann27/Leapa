@@ -1,10 +1,42 @@
 //! # overlay-win32
-//! In-game feedback that costs **zero WebView2**: a raw Win32 layered, topmost,
-//! transparent, non-activating, tool window painted with Direct2D. Used for the
-//! "clip saved" toast and the interactive hover/drag screen-region picker.
+//! In-game feedback that costs **zero WebView2**: raw Win32 layered, topmost,
+//! transparent, non-activating tool windows painted with Direct2D/DirectWrite
+//! (pre-multiplied alpha, grayscale AA, pushed via `UpdateLayeredWindow`).
 //!
-//! Anti-cheat note: when Anti-Cheat Safe Mode is active we do NOT set
-//! `WDA_EXCLUDEFROMCAPTURE` on the overlay. See `docs/ANTI_CHEAT_POLICY.md`.
+//! Two surfaces:
+//! - [`ToastWindow`] — the "Clip saved · 00:30" pill (upper-right of the
+//!   captured monitor by default) plus compact status pills (bookmark, mic,
+//!   encoder warning/recovery). Always click-through
+//!   (`WS_EX_TRANSPARENT | WS_EX_NOACTIVATE`).
+//! - [`PositionPicker`] — full-virtual-screen scrim where the toast preview is
+//!   dragged anywhere across monitors with corner/edge snapping and a
+//!   coordinate readout. It removes `WS_EX_TRANSPARENT` only while active and
+//!   restores `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` immediately on
+//!   confirm/cancel. The chosen position is a [`layout::ToastPlacement`] that
+//!   round-trips through JSON.
+//!
+//! Anti-cheat note: when Anti-Cheat Safe Mode is active we do NOT call
+//! `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on the overlay (that flag
+//! is itself a detection signal). See `docs/ANTI_CHEAT_POLICY.md`. The layered
+//! surfaces use `WS_EX_NOREDIRECTBITMAP` + `WS_EX_NOACTIVATE` + `WS_EX_TOOLWINDOW`
+//! and never take focus from the game.
+
+mod gfx;
+pub mod layout;
+mod picker;
+mod theme;
+mod toast;
+mod win;
+
+use std::path::Path;
+
+pub use layout::{
+    MonitorRect, SnapResult, ToastAnchor, ToastAnim, ToastKind, ToastPlacement, anchor_position,
+    format_duration_label, monitor_index_at, resolve_position, snap_position, toast_animation,
+    virtual_rect,
+};
+pub use picker::{PickerOutcome, PositionPicker};
+pub use toast::ToastWindow;
 
 #[derive(Debug, thiserror::Error)]
 pub enum OverlayError {
@@ -14,17 +46,32 @@ pub enum OverlayError {
     NotImplemented(&'static str),
 }
 
-/// Extends for the layered topmost overlay window style mask.
-pub const OVERLAY_EX_STYLES: u32 =
-    WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW;
-
+/// `WS_EX_NOREDIRECTIONBITMAP` (0x00200000; the scaffold had the wrong value
+/// 0x20000000, which `CreateWindowExW` rejects with E_INVALIDARG): keeps the
+/// layered surface out of DWM redirection.
+pub const WS_EX_NOREDIRECTBITMAP: u32 = 0x0020_0000;
 pub const WS_EX_TOPMOST: u32 = 0x0000_0008;
 pub const WS_EX_LAYERED: u32 = 0x0008_0000;
 pub const WS_EX_TRANSPARENT: u32 = 0x0000_0020;
 pub const WS_EX_NOACTIVATE: u32 = 0x0800_0000;
 pub const WS_EX_TOOLWINDOW: u32 = 0x0000_0080;
 
-/// A toast the daemon can raise after saving a clip.
+/// Toast / HUD window style: topmost layered click-through tool window that
+/// never activates and is not redirected by DWM.
+pub const OVERLAY_EX_STYLES: u32 = WS_EX_TOPMOST
+    | WS_EX_LAYERED
+    | WS_EX_TRANSPARENT
+    | WS_EX_NOACTIVATE
+    | WS_EX_TOOLWINDOW
+    | WS_EX_NOREDIRECTBITMAP;
+
+/// Position-picker style **while active**: `WS_EX_TRANSPARENT` is stripped so
+/// the overlay receives the pointer; `WS_EX_NOACTIVATE` stays on so the game
+/// keeps focus. Restored to [`OVERLAY_EX_STYLES`] on confirm/cancel.
+pub const PICKER_ACTIVE_EX_STYLES: u32 =
+    WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTBITMAP;
+
+/// A toast the daemon can raise after saving a clip (simple title/body form).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Toast {
     pub title: String,
@@ -55,6 +102,19 @@ impl Region {
     }
 }
 
+/// Brand palette (sRGB) re-exported for the daemon/UI status accents.
+pub mod colors {
+    pub use crate::theme::{
+        BG, DANGER, MUTED, PANEL, SUCCESS, SURFACE, TEXT, VIOLET, VIOLET_HOVER, WARNING,
+    };
+}
+
+/// Convenience: load a saved placement, falling back to the default upper-right
+/// corner when the config file is missing or invalid.
+pub fn load_placement_or_default(path: &Path) -> ToastPlacement {
+    ToastPlacement::load(path).unwrap_or_default()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,9 +134,36 @@ mod tests {
     }
 
     #[test]
-    fn styles_do_not_include_noredirectbitmap() {
-        // Guard the anti-cheat invariant: no capture-excluding style on the overlay.
-        const WS_EX_NOREDIRECTBITMAP: u32 = 0x2000_0000;
-        assert_eq!(OVERLAY_EX_STYLES & WS_EX_NOREDIRECTBITMAP, 0);
+    fn toast_styles_are_topmost_layered_click_through_and_not_redirected() {
+        for bit in [
+            WS_EX_TOPMOST,
+            WS_EX_LAYERED,
+            WS_EX_TRANSPARENT,
+            WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
+            WS_EX_NOREDIRECTBITMAP,
+        ] {
+            assert_eq!(OVERLAY_EX_STYLES & bit, bit, "missing style bit {bit:#x}");
+        }
+    }
+
+    #[test]
+    fn picker_active_style_is_interactive_but_never_activating() {
+        // Pointer must reach the picker while active...
+        assert_eq!(PICKER_ACTIVE_EX_STYLES & WS_EX_TRANSPARENT, 0);
+        // ...but it must never steal focus from a borderless game, and it keeps
+        // topmost/layered/toolwindow/noredirect.
+        for bit in [
+            WS_EX_TOPMOST,
+            WS_EX_LAYERED,
+            WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
+            WS_EX_NOREDIRECTBITMAP,
+        ] {
+            assert_eq!(PICKER_ACTIVE_EX_STYLES & bit, bit);
+        }
+        // Restoring OVERLAY_EX_STYLES brings click-through back.
+        assert_eq!(OVERLAY_EX_STYLES & WS_EX_TRANSPARENT, WS_EX_TRANSPARENT);
+        assert_eq!(PICKER_ACTIVE_EX_STYLES & WS_EX_TRANSPARENT, 0);
     }
 }

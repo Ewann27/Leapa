@@ -203,6 +203,56 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   faststart, and MF Source Reader decodes the 440 Hz tone / 660 Hz tone / mic as
   separate streams.
 
+## CRITICAL overlay-win32 / HUD invariants (Slice 3a, verified on AMD RX 9060 XT / Win10 19045)
+
+- Layered surfaces are plain Win32 popups: `WS_POPUP` + `WS_EX_TOPMOST | WS_EX_LAYERED |
+  WS_EX_TRANSPARENT | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTIONBITMAP`,
+  rendered with Direct2D (`ID2D1DCRenderTarget` bound to a memory DC holding a 32bpp
+  top-down DIB, `B8G8R8A8_UNORM` + `D2D1_ALPHA_MODE_PREMULTIPLIED`, DirectWrite text with
+  `D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE`) and pushed with
+  `UpdateLayeredWindow(..., ULW_ALPHA)` + `BLENDFUNCTION{AC_SRC_OVER, AC_SRC_ALPHA}`.
+  Zero WebView2. `WDA_EXCLUDEFROMCAPTURE` is NEVER set.
+- CRITICAL: `WS_EX_NOREDIRECTIONBITMAP` is `0x0020_0000` (the scaffold's
+  `0x2000_0000` made `CreateWindowExW` fail with E_INVALIDARG / 0x80070057).
+- `windows` 0.101 `ID2D1RenderTarget` methods are infallible (`BeginDraw`, `Clear`,
+  `SetTransform`, `FillRectangle`, `FillRoundedRectangle`, `DrawRoundedRectangle`,
+  `FillEllipse`, `DrawGeometry`, `DrawTextLayout` return `()`); only `EndDraw` returns
+  `Result`. Do not wrap them in `map_err`. `D2D1_ALPHA_MODE_PREMULTIPLIED`,
+  `D2D1_FIGURE_BEGIN_HOLLOW`, `D2D1_FIGURE_END_OPEN` live in `Direct2D::Common`;
+  `D2D1_ROUNDED_RECT` / `D2D1_ELLIPSE` / `D2D1_STROKE_STYLE_PROPERTIES` in `Direct2D`.
+  `BOOL` is `windows::core::BOOL`. `DefWindowProcW` is a Rust fn, so the `WNDCLASSEXW`
+  `lpfnWndProc` needs a tiny `unsafe extern "system" fn` wrapper.
+- Brand (assets/brand/System + Product + Themes, mirrored in `theme.rs`): Obsidian Violet
+  #09090B / #111114 / #18181D / #F4F4F5 / #A1A1AA / #8B5CF6 (+ #7C3AED, #10B981, #F59E0B,
+  #EF4444). Leapa mark in 64-space: arc `M50 42C50 8 14 8 14 40`, arrow
+  `M5 33L14 42L23 33`, dot (50,53) r5.5, stroke 9 round caps/joins. Hero pill = 32 px
+  tile r7 + 23 px mark, padding 8/20, gap 12, 15 px Inter medium text on a #18181D pill
+  with radius = half height. Compact = 24 px tile r6, 18 px mark, padding 6/14, gap 8,
+  13 px text. Voice: short, calm, factual ("Clip saved · 00:30", "Bookmark added",
+  "Mic muted", "Mic on", "Encoder warning/recovery · detail").
+- Hero toast: one-shot confirmation pulse (violet ring expand+fade, tile 0.90 -> 1.0 over
+  320 ms) + 110 ms fade in / 380 ms fade out; auto-hide after
+  `ToastKind::default_duration_ms` unless overridden. Positioning is pure (`layout.rs`):
+  8 anchors per monitor with 24 px margin, `Free` clamped to the virtual screen;
+  `ToastPlacement { anchor, x, y, monitor }` serde JSON (missing fields default to
+  top-right / monitor 0).
+- Position picker: same layered window resized to the virtual screen; strips
+  `WS_EX_TRANSPARENT` only while `run()` is active (`PICKER_ACTIVE_EX_STYLES` keeps
+  NOACTIVATE | TOOLWINDOW | TOPMOST | LAYERED | NOREDIRECTIONBITMAP) and restores
+  `OVERLAY_EX_STYLES` + hides immediately on confirm/cancel. Input is polled with
+  `GetCursorPos` + `GetAsyncKeyState` (no activation, no capture, no SendInput): LMB drag
+  snaps to the nearest corner/edge anchor within 28 px, LMB release confirms, Enter
+  confirms, Esc / right-click cancels.
+- Verified on hardware (real pixels via DXGI capture of the live toast): tile #8B5CF6,
+  pill #18181D, white glyph pixels exactly at the arc top (1729,41), arrow (1723,46) and
+  dot (1735,54) for the top-right toast rect (1706,24,190x48); picker scrim #0F0F10 over
+  a #141414 desktop, violet monitor outline, hint bar and readout box. External input
+  harness: Esc -> `confirmed=false` + click-through restored; drag top-right -> bottom-left
+  -> snapped `Bottom left (24,1008)` saved to `D:\leapa-test\toast-placement.json`.
+- Probe: `cargo run -p overlay-win32 --example toast_probe -- --config D:\leapa-test\toast-placement.json`
+  (demo + click-through diagnostics), `--pick` (drag or Esc), `--hold <ms>` (keep the hero
+  toast up for a screen-capture check).
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:
