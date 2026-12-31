@@ -40,6 +40,7 @@ thiserror = "2"
 
 # --- native OS (os-win slice 1) ---
 windows = "0.101.0"
+windows-core = "0.101.0"
 os-win = { path = "crates/os-win" }
 
 # --- verified pins for slices (uncomment as they are wired in) ---

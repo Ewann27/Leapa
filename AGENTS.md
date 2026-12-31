@@ -111,6 +111,23 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   session): a mid-run bitrate change takes effect on the next GOP. Per-frame `ICodecAPI`
   updates would require the direct-MFT path (deferred), not the Sink Writer.
 
+## CRITICAL WASAPI / audio-engine notes (Phase 2)
+
+- Session enumeration: `IMMDeviceEnumerator` (CoCreateInstance of CLSID
+  `{BCDE0395-E52F-467C-8E3D-C4579291692E}` — NOT a `windows` const) -> `GetDefaultAudioEndpoint(eRender, eConsole)`
+  -> `IMMDevice::Activate::<IAudioSessionManager2>` -> `GetSessionEnumerator()` -> `GetCount()` +
+  **`GetSession(i)`** (the method is `GetSession`, NOT `GetNext`) -> cast to `IAudioSessionControl2`.
+- `IMMDevice::Activate` is feature-gated behind `Win32_System_Com_StructuredStorage` +
+  `Win32_System_Variant` and takes NO iid arg (derives it from the generic `T`).
+- `IAudioSessionControl2::GetDisplayName` returns `Result<PWSTR>` (CoTaskMem-allocated) ->
+  free with `CoTaskMemFree`; `IsSystemSoundsSession` returns `HRESULT` (S_OK == it IS a system
+  sounds session), NOT a BOOL.
+- Root-PID resolution (`resolve_root_pid`) walks the ToolHelp parent chain while the PARENT's
+  image name matches — the top of a Chromium/Electron tree (Discord/Spotify). Unit-tested.
+- `IMMNotificationClient` uses the `#[implement]` macro, which requires `windows-core` as a
+  DIRECT dependency. `DeviceWatcher` inits COM (MTA) itself and balances `CoUninitialize` on
+  drop (discover runs its own init/uninit pair; don't assume COM stays up).
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

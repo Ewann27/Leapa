@@ -1,0 +1,63 @@
+{
+  "artboards": [
+    {
+      "file": "Main.dc.html",
+      "x": 0,
+      "y": 0,
+      "w": 1200,
+      "h": 800,
+      "title": "Logo"
+    },
+    {
+      "file": "Icons.dc.html",
+      "x": 1280,
+      "y": 0,
+      "w": 1200,
+      "h": 800,
+      "title": "App and tray icons"
+    },
+    {
+      "file": "Banner.dc.html",
+      "x": 0,
+      "y": 920,
+      "w": 1500,
+      "h": 500,
+      "title": "Banner"
+    },
+    {
+      "file": "Loading.dc.html",
+      "x": 1580,
+      "y": 920,
+      "w": 640,
+      "h": 400,
+      "title": "Loading screen (animated)"
+    },
+    {
+      "file": "Product.dc.html",
+      "x": 0,
+      "y": 1540,
+      "w": 1200,
+      "h": 700,
+      "title": "Toast, installer, empty state"
+    },
+    {
+      "file": "System.dc.html",
+      "x": 1280,
+      "y": 1540,
+      "w": 1200,
+      "h": 700,
+      "title": "Color and type"
+    },
+    {
+      "file": "Themes.dc.html",
+      "x": 0,
+      "y": 2360,
+      "w": 1200,
+      "h": 600,
+      "title": "Other themes"
+    }
+  ],
+  "launch": {
+    "view": "canvas"
+  }
+}
