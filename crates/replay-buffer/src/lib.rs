@@ -320,6 +320,7 @@ mod tests {
             timescale: 30,
             width: 64,
             height: 64,
+            entry_type: *b"avc1",
             avcc: mp4::box_of(
                 b"avcC",
                 &[0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42],

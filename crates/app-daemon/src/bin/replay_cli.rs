@@ -92,6 +92,9 @@ struct Args {
     out: PathBuf,
     capture_cursor: bool,
     res: Option<Resolution>,
+    codec: VideoCodec,
+    bitrate2: Option<u32>,
+    switch_after: Option<u32>,
 }
 
 impl Default for Args {
@@ -107,6 +110,9 @@ impl Default for Args {
             out: PathBuf::from("."),
             capture_cursor: true,
             res: None,
+            codec: VideoCodec::H264,
+            bitrate2: None,
+            switch_after: None,
         }
     }
 }
@@ -131,6 +137,18 @@ fn parse_args() -> Result<Args, String> {
             "--hotkey" => a.hotkey = next(&mut i)?,
             "--out" => a.out = PathBuf::from(next(&mut i)?),
             "--no-cursor" => a.capture_cursor = false,
+            "--codec" => {
+                a.codec = match next(&mut i)?.to_ascii_lowercase().as_str() {
+                    "h264" | "avc" => VideoCodec::H264,
+                    "hevc" | "h265" => VideoCodec::Hevc,
+                    "av1" => VideoCodec::Av1,
+                    other => return Err(format!("bad --codec '{other}'")),
+                }
+            }
+            "--bitrate2" => a.bitrate2 = Some(next(&mut i)?.parse().map_err(|_| "bad --bitrate2")?),
+            "--switch-after" => {
+                a.switch_after = Some(next(&mut i)?.parse().map_err(|_| "bad --switch-after")?)
+            }
             "--res" => {
                 let v = next(&mut i)?;
                 match v.to_ascii_lowercase().as_str() {
@@ -184,6 +202,9 @@ fn print_usage() {
          \x20 --seconds <n>     rolling window 10..600 (default 30)\n\
          \x20 --fps <n>         capture/encode fps 1..240 (default 30)\n\
          \x20 --res <preset>    480p|720p|1080p|1440p|4k|native (default native)\n\
+         \x20 --codec <c>       h264|hevc|av1 (default h264; falls back if unsupported)\n\
+         \x20 --bitrate2 <k>    switch to this bitrate after --switch-after seconds\n\
+         \x20 --switch-after <s> seconds before switching to --bitrate2\n\
          \x20 --bitrate <kbps>  target bitrate 1000..80000 (default 8000)\n\
          \x20 --mode <m>        ram | disk | hybrid (default ram)\n\
          \x20 --gop <sec>       segment / keyframe seconds (default 2.0)\n\
@@ -255,9 +276,25 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         Some(_) => format!("{}x{} (preset)", target_res.width, target_res.height),
         None => "native".to_string(),
     };
+    let caps = encoder_mft::detect_encoder_caps();
     println!(
-        "encoder: {} via MF Sink Writer (H.264, MF_LOW_LATENCY)  |  mode={:?}  window={}s  fps={}  bitrate={}kbps  res={}",
+        "codec caps (hardware): H.264={} HEVC={} AV1={}",
+        caps.h264, caps.hevc, caps.av1
+    );
+    // Resolve codec with a clean typed fallback if the adapter lacks it.
+    let codec = if caps.supports(args.codec) {
+        args.codec
+    } else {
+        println!(
+            "  codec {:?} not supported by this adapter -> falling back to H.264",
+            args.codec
+        );
+        VideoCodec::H264
+    };
+    println!(
+        "encoder: {} via MF Sink Writer ({:?}, MF_LOW_LATENCY)  |  mode={:?}  window={}s  fps={}  bitrate={}kbps  res={}",
         encoder_vendor_label(m.vendor),
+        codec,
         args.mode,
         args.seconds,
         args.fps,
@@ -282,8 +319,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             "disabled (--no-cursor)"
         }
     );
-    let cfg = EncoderConfig {
-        codec: VideoCodec::H264,
+    let mut cfg = EncoderConfig {
+        codec,
         fps: args.fps,
         bitrate_kbps: args.bitrate_kbps,
         gop_seconds: args.gop_seconds,
@@ -346,7 +383,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut seg_index = 0u64;
     let mut seg_local = 0u32;
-    let mut enc = open_segment(&segtmp, seg_index, &cfg)?;
+    // If the chosen codec's encoder can't be initialized through the MF Sink
+    // Writer (e.g. AV1's NV12 input path is rejected), fall back cleanly to H.264.
+    let mut enc = match open_segment(&segtmp, seg_index, &cfg) {
+        Ok(e) => e,
+        Err(err) if cfg.codec != VideoCodec::H264 => {
+            println!(
+                "  codec {:?} failed to initialize ({err}); falling back to H.264",
+                cfg.codec
+            );
+            cfg.codec = VideoCodec::H264;
+            open_segment(&segtmp, seg_index, &cfg)?
+        }
+        Err(err) => return Err(err),
+    };
     enc.write_nv12(&first, 0, dur_100ns)?;
     seg_local += 1;
 
@@ -373,6 +423,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
 
         let elapsed_us = t0.elapsed().as_micros() as i64;
+        // Live bitrate update: takes effect on the NEXT segment (GOP granularity),
+        // which is how MF Sink Writer handles dynamic bitrate without a freeze.
+        if let (Some(sw), Some(b2)) = (args.switch_after, args.bitrate2)
+            && elapsed_us >= sw as i64 * 1_000_000
+            && cfg.bitrate_kbps != b2
+        {
+            cfg.bitrate_kbps = b2;
+            println!("  (live bitrate -> {b2} kbps, effective next segment)");
+        }
         if elapsed_us >= frame_index * frame_dur_us {
             // Emit frame `frame_index`, sampling the latest desktop pixels.
             let got: Option<Vec<u8>> = match args.res {

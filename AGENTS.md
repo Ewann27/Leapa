@@ -97,6 +97,20 @@ on a Ryzen 5500 and caps at ~11 fps at 720p. Gotchas baked into the code:
   only the already-scaled NV12 is ever read back — never native BGRA.
 Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 on the AMD box.
 
+## Codec capability + live-bitrate notes (`encoder-mft`)
+
+- `detect_encoder_caps()` uses `MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, HARDWARE)` with an
+  **output-type filter** per codec. The raw `IMFActivate` attributes do NOT expose
+  `MF_MT_SUBTYPE` (reads back zero), so filtering by `MFT_REGISTER_TYPE_INFO` is the only
+  reliable way to detect H.264 / HEVC / AV1. Measured on AMD RX 9060 XT: all three present.
+- The MF Sink Writer accepts H.264 and HEVC NV12 input, but **rejects AV1** NV12 input with
+  `0xC00D36B4` under this configuration. The CLI catches a codec-init failure and falls back
+  to H.264 with a clean message — never crashes. HEVC output uses `hvc1`/`hvcC` (the stitcher
+  in `mp4.rs` handles both `avc1`/`avcC` and `hvc1`/`hvcC`).
+- Live bitrate is applied at **segment granularity** (each segment is a new Sink Writer
+  session): a mid-run bitrate change takes effect on the next GOP. Per-frame `ICodecAPI`
+  updates would require the direct-MFT path (deferred), not the Sink Writer.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

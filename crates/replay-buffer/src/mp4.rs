@@ -30,7 +30,9 @@ pub struct VideoParams {
     pub timescale: u32,
     pub width: u16,
     pub height: u16,
-    /// Raw `avcC` box bytes (kept verbatim for lossless remux).
+    /// Sample-entry fourcc actually used (`avc1`/`avc3`/`h264` or `hvc1`/`hev1`).
+    pub entry_type: [u8; 4],
+    /// Raw codec-config box bytes kept verbatim (`avcC` or `hvcC`).
     pub avcc: Vec<u8>,
     pub samples: Vec<Sample>,
 }
@@ -96,22 +98,29 @@ pub fn demux(buf: &[u8]) -> Result<VideoParams, Mp4Error> {
     let (minf_s, minf_e) = find_box(buf, mdia_s, mdia_e, b"minf").ok_or(Mp4Error::NotMp4)?;
     let (stbl_s, stbl_e) = find_box(buf, minf_s, minf_e, b"stbl").ok_or(Mp4Error::NotMp4)?;
 
-    // stsd -> first entry (avc1): width/height + avcC child.
+    // stsd -> first sample entry (H.264 or HEVC): width/height + config box.
     let (stsd_s, stsd_e) = find_box(buf, stbl_s, stbl_e, b"stsd").ok_or(Mp4Error::NotMp4)?;
-    // Locate the sample entry box ('avc1', or 'avc3'/'h264') by scanning the stsd body.
-    let entry = scan_box(buf, stsd_s, stsd_e, b"avc1")
-        .or_else(|| scan_box(buf, stsd_s, stsd_e, b"avc3"))
-        .or_else(|| scan_box(buf, stsd_s, stsd_e, b"h264"))
-        .ok_or_else(|| Mp4Error::Unsupported("no avc1 entry".into()))?;
+    let entry_types: [&[u8; 4]; 5] = [b"avc1", b"avc3", b"h264", b"hvc1", b"hev1"];
+    let mut found = None;
+    let mut entry_type = *b"avc1";
+    for t in entry_types {
+        if let Some(e) = scan_box(buf, stsd_s, stsd_e, t) {
+            found = Some(e);
+            entry_type = *t;
+            break;
+        }
+    }
+    let entry = found.ok_or_else(|| Mp4Error::Unsupported("no sample entry".into()))?;
     let entry_body = entry.0 + 8; // skip entry size + type
     // VisualSampleEntry as emitted by MF: 6 reserved + 2 dref + 16 pre_defined/reserved,
     // then width(u16) at entry_body+24 and height(u16) at +26.
     let width = be16(buf, entry_body + 24);
     let height = be16(buf, entry_body + 26);
-    // avcC is a child near the end of the avc1 entry; scan for it robustly.
+    // Config box (avcC for H.264, hvcC for HEVC) is a child near the end; scan for it.
     let (avcc_off, avcc_end) = scan_box(buf, entry_body, entry.1, b"avcC")
-        .ok_or_else(|| Mp4Error::Unsupported("no avcC".into()))?;
-    let avcc = buf[avcc_off..avcc_end].to_vec(); // include the avcC box header
+        .or_else(|| scan_box(buf, entry_body, entry.1, b"hvcC"))
+        .ok_or_else(|| Mp4Error::Unsupported("no codec config".into()))?;
+    let avcc = buf[avcc_off..avcc_end].to_vec(); // include the config box header
 
     // stsz -> sample sizes.
     let (stsz_s, stsz_e) = find_box(buf, stbl_s, stbl_e, b"stsz").ok_or(Mp4Error::NotMp4)?;
@@ -201,6 +210,7 @@ pub fn demux(buf: &[u8]) -> Result<VideoParams, Mp4Error> {
         timescale,
         width,
         height,
+        entry_type,
         avcc,
         samples,
     })
@@ -285,7 +295,7 @@ pub fn mux(params: &VideoParams) -> Vec<u8> {
         push_u16(&mut avc1, 0x0018); // depth
         push_u16(&mut avc1, 0xFFFF); // pre_defined = -1
         avc1.extend_from_slice(&params.avcc);
-        let avc1_box = box_of(b"avc1", &avc1);
+        let avc1_box = box_of(&params.entry_type, &avc1);
 
         let mut stsd = Vec::new();
         push_u32(&mut stsd, 1); // entry_count
@@ -482,6 +492,7 @@ mod tests {
             timescale: 30,
             width: 1280,
             height: 720,
+            entry_type: *b"avc1",
             avcc: box_of(
                 b"avcC",
                 &[0x01, 0x64, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x64],
@@ -512,6 +523,7 @@ mod tests {
             timescale: 30,
             width: 640,
             height: 360,
+            entry_type: *b"avc1",
             avcc: box_of(
                 b"avcC",
                 &[0x01, 0x64, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x64],

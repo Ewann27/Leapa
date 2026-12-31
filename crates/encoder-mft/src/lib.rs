@@ -14,26 +14,108 @@
 
 use core_types::{EncoderConfig, EncoderVendor};
 use windows::Win32::Media::MediaFoundation::{
-    IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter,
-    MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFCreateAttributes,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFCreateSinkWriterFromURL,
-    MFMediaType_Video, MFStartup, MFVideoFormat_H264, MFVideoFormat_NV12,
+    IMFActivate, IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample,
+    IMFSinkWriter, MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE,
+    MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
+    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE,
+    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
+    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Video, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
+    MFT_ENUM_FLAG_HARDWARE, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
+    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
-use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
-use windows::core::PCWSTR;
+use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
+use windows::core::{GUID, PCWSTR};
 
 #[derive(Debug, thiserror::Error)]
 pub enum EncoderError {
     #[error("no hardware encoder found (would fall back)")]
     NoHardware,
+    #[error("codec {0} not supported by any hardware encoder on this adapter")]
+    Unsupported(String),
     #[error("media foundation error: {0}")]
     MF(String),
     #[error("encode failed: {0}")]
     Failed(String),
+}
+
+/// Which hardware video codecs this machine's encoders advertise. Detected via
+/// `MFTEnumEx(MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE)`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct EncoderCaps {
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
+    /// True if at least one hardware video encoder was enumerated.
+    pub any_hardware: bool,
+}
+
+impl EncoderCaps {
+    pub fn supports(&self, codec: core_types::VideoCodec) -> bool {
+        use core_types::VideoCodec::*;
+        match codec {
+            H264 => self.h264,
+            Hevc => self.hevc,
+            Av1 => self.av1,
+        }
+    }
+}
+
+/// True if a hardware video encoder exists that outputs `subtype` (e.g. H264).
+/// Uses `MFTEnumEx` with an output-type filter — the documented way to test for
+/// a codec without activating each MFT (the raw activate attributes do not
+/// expose `MF_MT_SUBTYPE`).
+fn hw_encoder_for(subtype: &GUID) -> bool {
+    unsafe {
+        let info = MFT_REGISTER_TYPE_INFO {
+            guidMajorType: MFMediaType_Video,
+            guidSubtype: *subtype,
+        };
+        let mut pp: *mut Option<IMFActivate> = std::ptr::null_mut();
+        let mut count: u32 = 0;
+        let r = MFTEnumEx(
+            MFT_CATEGORY_VIDEO_ENCODER,
+            MFT_ENUM_FLAG_HARDWARE,
+            None,
+            Some(&info),
+            &mut pp,
+            &mut count,
+        );
+        let ok = r.is_ok() && count > 0;
+        if !pp.is_null() {
+            CoTaskMemFree(Some(pp as *const core::ffi::c_void));
+        }
+        ok
+    }
+}
+
+/// Enumerate hardware video encoders and report which codecs they advertise.
+/// Never panics; on any MF failure returns all-false (callers fall back).
+pub fn detect_encoder_caps() -> EncoderCaps {
+    unsafe {
+        let _ = MFStartup(MF_VERSION, 0);
+    }
+    let h264 = hw_encoder_for(&MFVideoFormat_H264);
+    let hevc = hw_encoder_for(&MFVideoFormat_HEVC);
+    let av1 = hw_encoder_for(&MFVideoFormat_AV1);
+    EncoderCaps {
+        h264,
+        hevc,
+        av1,
+        any_hardware: h264 || hevc || av1,
+    }
+}
+
+/// Return `Ok(())` if a hardware encoder for `codec` exists, else a typed
+/// [`EncoderError::Unsupported`] so callers can fall back cleanly.
+pub fn check_codec(codec: core_types::VideoCodec) -> Result<(), EncoderError> {
+    let caps = detect_encoder_caps();
+    if caps.supports(codec) {
+        Ok(())
+    } else {
+        Err(EncoderError::Unsupported(format!("{codec:?}")))
+    }
 }
 
 /// Fallback order when the preferred vendor is unavailable (pure, tested now).
@@ -88,12 +170,21 @@ impl H264SinkWriter {
             )
             .map_err(|e| EncoderError::MF(format!("CreateSinkWriter: {e}")))?;
 
-            // Output (H.264) media type.
+            // Output (codec) media type.
+            let (subtype, profile, level) = match cfg.codec {
+                core_types::VideoCodec::H264 => {
+                    (MFVideoFormat_H264, 77u32 /*Main*/, 40u32 /*4.0*/)
+                }
+                core_types::VideoCodec::Hevc => {
+                    (MFVideoFormat_HEVC, 1u32 /*Main*/, 120u32 /*4.0*/)
+                }
+                core_types::VideoCodec::Av1 => (MFVideoFormat_AV1, 0u32 /*Main*/, 0u32),
+            };
             let out: IMFMediaType =
                 MFCreateMediaType().map_err(|e| EncoderError::MF(e.to_string()))?;
             out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
                 .map_err(|e| EncoderError::MF(e.to_string()))?;
-            out.SetGUID(&MF_MT_SUBTYPE, &MFVideoFormat_H264)
+            out.SetGUID(&MF_MT_SUBTYPE, &subtype)
                 .map_err(|e| EncoderError::MF(e.to_string()))?;
             out.SetUINT64(
                 &MF_MT_FRAME_SIZE,
@@ -106,9 +197,9 @@ impl H264SinkWriter {
                 .map_err(|e| EncoderError::MF(e.to_string()))?;
             out.SetUINT32(&MF_MT_INTERLACE_MODE, 2 /* progressive */)
                 .map_err(|e| EncoderError::MF(e.to_string()))?;
-            out.SetUINT32(&MF_MT_MPEG2_PROFILE, 77 /* Main */)
+            out.SetUINT32(&MF_MT_MPEG2_PROFILE, profile)
                 .map_err(|e| EncoderError::MF(e.to_string()))?;
-            out.SetUINT32(&MF_MT_MPEG2_LEVEL, 40 /* 4.0 */)
+            out.SetUINT32(&MF_MT_MPEG2_LEVEL, level)
                 .map_err(|e| EncoderError::MF(e.to_string()))?;
 
             let stream = sink
