@@ -27,7 +27,9 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use capture_engine::{AdapterLuidArg, DxgiDuplication, to_nv12};
+use capture_engine::{
+    AdapterLuidArg, BgraFrame, DxgiDuplication, resolution_preset, scale_bilinear, to_nv12,
+};
 use core_types::{BufferMode, EncoderConfig, Resolution, VideoCodec};
 use encoder_mft::H264SinkWriter;
 use os_win::{GpuVendor, enumerate_monitors};
@@ -91,6 +93,7 @@ struct Args {
     hotkey: String,
     out: PathBuf,
     capture_cursor: bool,
+    res: Option<Resolution>,
 }
 
 impl Default for Args {
@@ -105,6 +108,7 @@ impl Default for Args {
             hotkey: "ctrl+alt+s".into(),
             out: PathBuf::from("."),
             capture_cursor: true,
+            res: None,
         }
     }
 }
@@ -129,6 +133,18 @@ fn parse_args() -> Result<Args, String> {
             "--hotkey" => a.hotkey = next(&mut i)?,
             "--out" => a.out = PathBuf::from(next(&mut i)?),
             "--no-cursor" => a.capture_cursor = false,
+            "--res" => {
+                let v = next(&mut i)?;
+                match v.to_ascii_lowercase().as_str() {
+                    "native" | "source" | "" => a.res = None,
+                    other => {
+                        a.res = Some(
+                            resolution_preset(other)
+                                .ok_or_else(|| format!("bad --res '{other}'"))?,
+                        )
+                    }
+                }
+            }
             "--mode" => {
                 a.mode = match next(&mut i)?.to_ascii_lowercase().as_str() {
                     "ram" => BufferMode::Ram,
@@ -169,6 +185,7 @@ fn print_usage() {
          \x20 --monitor <n>     monitor index (default 0)\n\
          \x20 --seconds <n>     rolling window 10..600 (default 30)\n\
          \x20 --fps <n>         capture/encode fps 1..240 (default 30)\n\
+         \x20 --res <preset>    480p|720p|1080p|1440p|4k|native (default native)\n\
          \x20 --bitrate <kbps>  target bitrate 1000..80000 (default 8000)\n\
          \x20 --mode <m>        ram | disk | hybrid (default ram)\n\
          \x20 --gop <sec>       segment / keyframe seconds (default 2.0)\n\
@@ -194,6 +211,22 @@ fn timestamp_name() -> String {
         .map(|d| d.as_secs())
         .unwrap_or(0);
     format!("leapa_replay_{secs}.mp4")
+}
+
+/// Convert a captured BGRA frame to NV12, scaling to `target` first when it
+/// differs from the frame's native size (the cursor is already composited at
+/// native resolution inside `DxgiDuplication::capture`).
+fn frame_to_nv12(f: &BgraFrame, target: Option<Resolution>) -> Vec<u8> {
+    let (sw, sh) = (f.size.width as usize, f.size.height as usize);
+    match target {
+        Some(t)
+            if (t.width as usize, t.height as usize) != (sw, sh) && t.width > 0 && t.height > 0 =>
+        {
+            let scaled = scale_bilinear(&f.data, sw, sh, t);
+            to_nv12(&scaled, t.width as usize, t.height as usize)
+        }
+        _ => to_nv12(&f.data, sw, sh),
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
@@ -222,22 +255,32 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         os.build, os.is_win11
     );
     println!(
-        "monitor {}: {}x{} @{}Hz  vendor={:?}  luid=({:#x},{:#x})",
+        "monitor {}: {}x{} @{}Hz  vendor={:?}  luid=({:#x},{:#x})  output_index={}",
         args.monitor,
         m.width(),
         m.height(),
         m.refresh_hz,
         m.vendor,
         m.owning_adapter.high,
-        m.owning_adapter.low
+        m.owning_adapter.low,
+        m.output_index
     );
+    let target_res = args.res.unwrap_or(Resolution {
+        width: m.width(),
+        height: m.height(),
+    });
+    let res_label = match args.res {
+        Some(_) => format!("{}x{} (preset)", target_res.width, target_res.height),
+        None => "native".to_string(),
+    };
     println!(
-        "encoder: {} via MF Sink Writer (H.264, MF_LOW_LATENCY)  |  mode={:?}  window={}s  fps={}  bitrate={}kbps",
+        "encoder: {} via MF Sink Writer (H.264, MF_LOW_LATENCY)  |  mode={:?}  window={}s  fps={}  bitrate={}kbps  res={}",
         encoder_vendor_label(m.vendor),
         args.mode,
         args.seconds,
         args.fps,
-        args.bitrate_kbps
+        args.bitrate_kbps,
+        res_label
     );
 
     // --- capture bound to the monitor's owning GPU adapter ---------------------
@@ -246,9 +289,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             high: m.owning_adapter.high,
             low: m.owning_adapter.low,
         },
-        0,
+        m.output_index,
     )?;
-    let size = dup.size();
     dup.set_capture_cursor(args.capture_cursor);
     println!(
         "cursor: {}",
@@ -263,10 +305,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         fps: args.fps,
         bitrate_kbps: args.bitrate_kbps,
         gop_seconds: args.gop_seconds,
-        resolution: Resolution {
-            width: size.width,
-            height: size.height,
-        },
+        resolution: target_res,
         ..EncoderConfig::default()
     };
 
@@ -311,11 +350,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut last_nv12: Option<Vec<u8>> = None;
     for _ in 0..120 {
         if let Some(f) = dup.capture(50)? {
-            last_nv12 = Some(to_nv12(
-                &f.data,
-                f.size.width as usize,
-                f.size.height as usize,
-            ));
+            last_nv12 = Some(frame_to_nv12(&f, args.res));
             break;
         }
     }
@@ -353,11 +388,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         if elapsed_us >= frame_index * frame_dur_us {
             // Emit frame `frame_index`, sampling the latest desktop pixels.
             if let Some(f) = dup.capture(0)? {
-                last_nv12 = Some(to_nv12(
-                    &f.data,
-                    f.size.width as usize,
-                    f.size.height as usize,
-                ));
+                last_nv12 = Some(frame_to_nv12(&f, args.res));
                 if !logged_cursor && let Some(pi) = dup.last_pointer_shape() {
                     println!(
                         "  (hardware cursor composited: {}x{} kind={} at {},{})",

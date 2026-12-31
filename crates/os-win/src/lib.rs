@@ -120,6 +120,10 @@ pub struct MonitorInfo {
     pub vendor: GpuVendor,
     pub is_primary: bool,
     pub device_name: String,
+    /// Index of this output **within its owning adapter** (`EnumOutputs` index).
+    /// Required to bind a DXGI duplication to the correct output on multi-monitor
+    /// adapters; `id` is the global enumeration index and is NOT this value.
+    pub output_index: u32,
 }
 
 impl MonitorInfo {
@@ -149,7 +153,7 @@ pub fn enumerate_monitors() -> Result<Vec<MonitorInfo>, OsError> {
             let vendor = GpuVendor::from_id(desc.VendorId);
             let mut output_index = 0u32;
             while let Ok(output) = adapter.EnumOutputs(output_index) {
-                if let Some(m) = monitor_from_output(&output, luid, vendor, id) {
+                if let Some(m) = monitor_from_output(&output, luid, vendor, id, output_index) {
                     out.push(m);
                     id += 1;
                 }
@@ -166,6 +170,7 @@ unsafe fn monitor_from_output(
     luid: AdapterLuid,
     vendor: GpuVendor,
     id: u32,
+    output_index: u32,
 ) -> Option<MonitorInfo> {
     unsafe {
         let d = output.GetDesc().ok()?;
@@ -186,6 +191,7 @@ unsafe fn monitor_from_output(
             vendor,
             is_primary: rect.left == 0 && rect.top == 0,
             device_name,
+            output_index,
         })
     }
 }

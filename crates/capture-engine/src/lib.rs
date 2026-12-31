@@ -601,9 +601,48 @@ fn blend_pixel(dst: &mut [u8], dw: usize, dh: usize, x: i32, y: i32, bgra: [u8; 
     }
 }
 
+/// Standard 16:9 output presets for `--res`. Returns the target resolution for a
+/// known name (`480p`/`720p`/`1080p`/`1440p`/`4k` + aliases), else `None`.
+/// The caller treats `None` as "native" (no scaling) or an error.
+pub fn resolution_preset(name: &str) -> Option<Resolution> {
+    let (width, height) = match name.trim().to_ascii_lowercase().as_str() {
+        "480p" | "sd" => (854, 480),
+        "720p" | "hd" => (1280, 720),
+        "1080p" | "1080" | "fhd" => (1920, 1080),
+        "1440p" | "2k" | "qhd" => (2560, 1440),
+        "4k" | "uhd" | "2160p" => (3840, 2160),
+        _ => return None,
+    };
+    Some(Resolution { width, height })
+}
+
+/// Validate a capture/encode frame rate against the supported preset set.
+pub fn fps_supported(fps: u32) -> bool {
+    matches!(fps, 30 | 60 | 120) || (1..=240).contains(&fps)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn resolution_presets() {
+        assert_eq!(
+            resolution_preset("720p"),
+            Some(Resolution {
+                width: 1280,
+                height: 720
+            })
+        );
+        assert_eq!(
+            resolution_preset("4K"),
+            Some(Resolution {
+                width: 3840,
+                height: 2160
+            })
+        );
+        assert_eq!(resolution_preset("bogus"), None);
+    }
 
     #[test]
     fn nv12_size_is_1_5x() {
