@@ -49,6 +49,15 @@ re-enable them.
 - The Tauri editor window must be **destroyed on close** (`destroyOnClose`), never hidden.
 - On Windows 10 build 19045 default to **DXGI** (WGC capture border cannot be hidden there).
 
+## CRITICAL encoder invariant — do NOT remove
+
+The MF Sink Writer **must** be created with the `MF_LOW_LATENCY` attribute set to 1
+(see `encoder-mft::H264SinkWriter::new`). Without it, the hardware H.264 MFT (AMF/NVENC/QSV)
+rejects the NV12 input media type with `0xC00D36B4` (`MF_E_INVALIDMEDIATYPE`) and **no
+recording is possible**. This was verified on real AMD RX 9060 XT / Win10 19045 hardware.
+`MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS` must also stay set so MF prefers the hardware
+encoder. Any refactor that drops `MF_LOW_LATENCY` will silently break encoding at runtime.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

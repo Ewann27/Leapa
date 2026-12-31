@@ -181,7 +181,10 @@ dependencies = [
 name = "replay-buffer"
 version = "0.1.0"
 dependencies = [
+ "capture-engine",
  "core-types",
+ "encoder-mft",
+ "os-win",
  "thiserror",
 ]
 

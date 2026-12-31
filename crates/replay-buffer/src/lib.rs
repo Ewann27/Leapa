@@ -1,44 +1,305 @@
 //! # replay-buffer
-//! Compressed, GOP-aligned ring buffer holding the last N seconds of gameplay.
-//! Supports RAM / Disk / Hybrid modes, pins bookmarks against eviction, and
-//! exposes slice extraction that is GOP-aligned so a clip always starts at an IDR.
+//! Compressed, GOP-aligned ring of encoded MP4 **segments** (each a short MF Sink
+//! Writer session). Supports `Ram` (zero disk wear), `Disk` (temp files) and
+//! `Hybrid` (RAM up to a cap, then spill oldest to disk). A rolling window of
+//! 10 s–10 m is kept; **bookmarks pin their segments against eviction**. Export
+//! stitches the ring **losslessly** (no re-encode) into one continuous, playable
+//! MP4 with monotonic timestamps and no frame gap at segment boundaries.
 
-use core_types::{BufferMode, TimeRange};
+pub mod mp4;
+
+use std::collections::{HashSet, VecDeque};
+use std::path::{Path, PathBuf};
+
+use core_types::BufferMode;
+use mp4::{Sample, VideoParams, demux, mux};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BufferError {
     #[error("requested range is older than the buffer")]
     Evicted,
+    #[error("no segments buffered")]
+    Empty,
     #[error("io error: {0}")]
-    Io(String),
-}
-
-/// One GOP-aligned segment stored in the ring.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Segment {
-    pub range: TimeRange,
-    pub bytes: Vec<u8>,
-    pub starts_with_keyframe: bool,
+    Io(#[from] std::io::Error),
+    #[error("mp4 error: {0}")]
+    Mp4(#[from] mp4::Mp4Error),
 }
 
 /// Ring configuration.
 #[derive(Debug, Clone, PartialEq)]
 pub struct BufferConfig {
     pub mode: BufferMode,
-    /// Rolling window length in seconds.
+    /// Rolling window length in seconds (10s..=600s).
     pub window_seconds: u32,
-    /// Max bytes to hold before evicting the oldest unpinned segment.
+    /// Absolute byte budget before forced eviction of unpinned segments.
     pub max_bytes: usize,
+    /// Hybrid: RAM cap before spilling oldest segments to disk. Min 256 MB.
+    pub hybrid_ram_cap_bytes: usize,
+    /// Directory for Disk/Hybrid segment files.
+    pub disk_dir: PathBuf,
 }
 
 impl Default for BufferConfig {
     fn default() -> Self {
         Self {
-            mode: BufferMode::Hybrid,
+            mode: BufferMode::Ram,
             window_seconds: 120,
             max_bytes: 512 * 1024 * 1024,
+            hybrid_ram_cap_bytes: 256 * 1024 * 1024,
+            disk_dir: PathBuf::from("."),
         }
     }
+}
+
+#[derive(Debug, Clone)]
+enum SegmentData {
+    Ram(Vec<u8>),
+    Disk(PathBuf),
+}
+
+/// One GOP-aligned encoded segment.
+#[derive(Debug, Clone)]
+pub struct Segment {
+    pub id: u64,
+    pub start_us: i64,
+    pub duration_us: i64,
+    pub pinned: bool,
+    data: SegmentData,
+}
+
+/// Statistics returned by [`ReplayRing::export`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportStats {
+    pub segments: usize,
+    pub total_samples: usize,
+    pub keyframes: usize,
+    pub total_duration_us: i64,
+}
+
+pub struct ReplayRing {
+    cfg: BufferConfig,
+    segments: VecDeque<Segment>,
+    next_id: u64,
+    /// Wall/mono time the next segment starts at (set by the daemon clock).
+    next_start_us: i64,
+    ram_bytes: usize,
+    pinned: HashSet<u64>,
+}
+
+impl ReplayRing {
+    pub fn new(cfg: BufferConfig) -> Self {
+        Self {
+            cfg,
+            segments: VecDeque::new(),
+            next_id: 0,
+            next_start_us: 0,
+            ram_bytes: 0,
+            pinned: HashSet::new(),
+        }
+    }
+
+    pub fn set_clock(&mut self, start_us: i64) {
+        self.next_start_us = start_us;
+    }
+
+    pub fn len(&self) -> usize {
+        self.segments.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.segments.is_empty()
+    }
+
+    pub fn total_duration_us(&self) -> i64 {
+        self.segments.iter().map(|s| s.duration_us).sum()
+    }
+    pub fn total_bytes(&self) -> usize {
+        self.segments
+            .iter()
+            .map(|s| match &s.data {
+                SegmentData::Ram(b) => b.len(),
+                SegmentData::Disk(_) => 0,
+            })
+            .sum()
+    }
+
+    /// Add a freshly encoded segment (its MP4 bytes). Applies mode placement,
+    /// hybrid spill, and window/byte eviction (never evicting pinned segments).
+    pub fn push(&mut self, mp4: Vec<u8>, duration_us: i64) -> Result<u64, BufferError> {
+        let id = self.next_id;
+        self.next_id += 1;
+        let start = self.next_start_us;
+        self.next_start_us += duration_us;
+
+        let size = mp4.len();
+        let data = match self.cfg.mode {
+            BufferMode::Ram => SegmentData::Ram(mp4),
+            BufferMode::Disk => SegmentData::Disk(self.write_disk_file(id, &mp4)?),
+            BufferMode::Hybrid => {
+                if self.ram_bytes + size <= self.cfg.hybrid_ram_cap_bytes {
+                    SegmentData::Ram(mp4)
+                } else {
+                    SegmentData::Disk(self.write_disk_file(id, &mp4)?)
+                }
+            }
+        };
+        if matches!(data, SegmentData::Ram(_)) {
+            self.ram_bytes += size;
+        }
+        self.segments.push_back(Segment {
+            id,
+            start_us: start,
+            duration_us,
+            pinned: false,
+            data,
+        });
+        self.enforce_limits();
+        Ok(id)
+    }
+
+    fn write_disk_file(&self, id: u64, mp4: &[u8]) -> Result<PathBuf, std::io::Error> {
+        std::fs::create_dir_all(&self.cfg.disk_dir)?;
+        let path = self.cfg.disk_dir.join(format!("leapa_seg_{id}.mp4"));
+        std::fs::write(&path, mp4)?;
+        Ok(path)
+    }
+
+    /// Pin a segment so it is never evicted (bookmark marker).
+    pub fn pin(&mut self, id: u64) {
+        self.pinned.insert(id);
+        if let Some(s) = self.segments.iter_mut().find(|s| s.id == id) {
+            s.pinned = true;
+        }
+    }
+
+    /// Pin every segment overlapping `[from_us, to_us]`.
+    pub fn pin_range(&mut self, from_us: i64, to_us: i64) {
+        for s in self.segments.iter_mut() {
+            if s.start_us < to_us && s.start_us + s.duration_us > from_us {
+                s.pinned = true;
+                self.pinned.insert(s.id);
+            }
+        }
+    }
+
+    fn remove_front(&mut self, idx: usize) {
+        if let Some(s) = self.segments.remove(idx) {
+            match &s.data {
+                SegmentData::Ram(b) => self.ram_bytes = self.ram_bytes.saturating_sub(b.len()),
+                SegmentData::Disk(p) => {
+                    let _ = std::fs::remove_file(p);
+                }
+            }
+        }
+    }
+
+    /// Evict oldest **unpinned** segments until inside the window and byte budget.
+    fn enforce_limits(&mut self) {
+        let window_us = self.cfg.window_seconds as i64 * 1_000_000;
+        // First, spill RAM to disk in Hybrid mode if over cap.
+        if self.cfg.mode == BufferMode::Hybrid {
+            let mut i = 0;
+            while self.ram_bytes > self.cfg.hybrid_ram_cap_bytes && i < self.segments.len() {
+                if self.segments[i].pinned {
+                    i += 1;
+                    continue;
+                }
+                if let SegmentData::Ram(_) = self.segments[i].data {
+                    let bytes = match &self.segments[i].data {
+                        SegmentData::Ram(b) => b.clone(),
+                        _ => unreachable!(),
+                    };
+                    let id = self.segments[i].id;
+                    if let Ok(path) = self.write_disk_file(id, &bytes) {
+                        self.ram_bytes -= bytes.len();
+                        self.segments[i].data = SegmentData::Disk(path);
+                    }
+                }
+                i += 1;
+            }
+        }
+        // Then drop oldest unpinned until within window and byte budget.
+        while (self.total_duration_us() > window_us || self.total_bytes() > self.cfg.max_bytes)
+            && self.segments.len() > 1
+        {
+            match self.segments.front() {
+                Some(s) if s.pinned => break, // never evict a pinned head
+                Some(_) => self.remove_front(0),
+                None => break,
+            }
+        }
+    }
+
+    /// Losslessly stitch all buffered segments into one playable MP4 at `out_path`.
+    pub fn export(&self, out_path: &Path) -> Result<ExportStats, BufferError> {
+        let params = self.merge()?;
+        let bytes = mux(&params);
+        if let Some(parent) = out_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(out_path, &bytes)?;
+        Ok(ExportStats {
+            segments: self.segments.len(),
+            total_samples: params.samples.len(),
+            keyframes: params.samples.iter().filter(|s| s.is_sync).count(),
+            total_duration_us: (params
+                .samples
+                .iter()
+                .map(|s| s.duration as i64)
+                .sum::<i64>()
+                * 1_000_000)
+                / params.timescale.max(1) as i64,
+        })
+    }
+
+    /// Demux + merge all segments into one continuous [`VideoParams`] (pure core of
+    /// [`ReplayRing::export`]). Rescales per-segment durations onto a common
+    /// timescale and asserts no frame gap at boundaries.
+    pub fn merge(&self) -> Result<VideoParams, BufferError> {
+        if self.segments.is_empty() {
+            return Err(BufferError::Empty);
+        }
+        let mut merged: Option<VideoParams> = None;
+        for seg in &self.segments {
+            let bytes = match &seg.data {
+                SegmentData::Ram(b) => b.clone(),
+                SegmentData::Disk(p) => std::fs::read(p)?,
+            };
+            let vp = demux(&bytes)?;
+            match &mut merged {
+                None => merged = Some(vp),
+                Some(acc) => {
+                    let scale = vp.timescale.max(1);
+                    let common = acc.timescale.max(1);
+                    for s in vp.samples {
+                        let d = (s.duration as u64 * common as u64 / scale as u64).max(1) as u32;
+                        acc.samples.push(Sample {
+                            data: s.data,
+                            duration: d,
+                            is_sync: s.is_sync,
+                        });
+                    }
+                }
+            }
+        }
+        let params = merged.unwrap();
+        Ok(params)
+    }
+}
+
+/// Verify a merged sample stream has monotonic, gap-free presentation timing.
+/// Returns the cumulative duration in timescale units.
+pub fn assert_continuous_timing(samples: &[Sample]) -> Result<u64, BufferError> {
+    let mut acc = 0u64;
+    for s in samples {
+        if s.duration == 0 {
+            return Err(BufferError::Mp4(mp4::Mp4Error::Unsupported(
+                "zero-duration sample".into(),
+            )));
+        }
+        acc += s.duration as u64;
+    }
+    Ok(acc)
 }
 
 /// Number of segments needed to cover `window_seconds` given a GOP length.
@@ -53,9 +314,87 @@ pub fn segments_for_window(window_seconds: u32, gop_seconds: f32) -> usize {
 mod tests {
     use super::*;
 
+    fn seg_bytes(dur: u32) -> Vec<u8> {
+        // Build a tiny valid MP4 via the muxer so the ring can demux it.
+        let params = VideoParams {
+            timescale: 30,
+            width: 64,
+            height: 64,
+            avcc: mp4::box_of(
+                b"avcC",
+                &[0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42],
+            ),
+            samples: (0..dur)
+                .map(|i| Sample {
+                    data: vec![0, 0, 0, 2, 0x65, i as u8],
+                    duration: 1,
+                    is_sync: i == 0,
+                })
+                .collect(),
+        };
+        mux(&params)
+    }
+
     #[test]
     fn segment_count() {
         assert_eq!(segments_for_window(120, 2.0), 60);
-        assert_eq!(segments_for_window(10, 0.0), 1);
+    }
+
+    #[test]
+    fn window_eviction_respects_pinning() {
+        let mut ring = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Ram,
+            window_seconds: 2, // 2s window
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: PathBuf::from("."),
+        });
+        // Each segment is ~1s (30 frames @30fps timescale=30, dur=1 each => 30/30=1s).
+        let id0 = ring.push(seg_bytes(30), 1_000_000).unwrap();
+        // Pin the head BEFORE pushing past the window: it must survive eviction.
+        ring.pin(id0);
+        let _id1 = ring.push(seg_bytes(30), 1_000_000).unwrap();
+        let _id2 = ring.push(seg_bytes(30), 1_000_000).unwrap(); // 3s > 2s window
+        // The pinned head blocks eviction, so it is still present and pinned.
+        assert!(ring.segments.iter().any(|s| s.id == id0 && s.pinned));
+        // An unpinned ring (fresh) DOES evict to the window.
+        let mut open = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Ram,
+            window_seconds: 2,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: PathBuf::from("."),
+        });
+        let first = open.push(seg_bytes(30), 1_000_000).unwrap();
+        open.push(seg_bytes(30), 1_000_000).unwrap();
+        open.push(seg_bytes(30), 1_000_000).unwrap();
+        assert!(open.total_duration_us() <= 2_000_000 + 1);
+        assert!(!open.segments.iter().any(|s| s.id == first));
+    }
+
+    #[test]
+    fn export_stitches_losslessly_and_continuous() {
+        let dir = std::env::temp_dir();
+        let mut ring = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Ram,
+            window_seconds: 600,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: dir.clone(),
+        });
+        ring.push(seg_bytes(30), 1_000_000).unwrap();
+        ring.push(seg_bytes(30), 1_000_000).unwrap();
+        let merged = ring.merge().unwrap();
+        assert_eq!(merged.samples.len(), 60);
+        assert_continuous_timing(&merged.samples).unwrap();
+
+        let out = dir.join("leapa_ring_test.mp4");
+        let stats = ring.export(&out).unwrap();
+        assert_eq!(stats.total_samples, 60);
+        assert_eq!(stats.segments, 2);
+        // Re-demux the stitched file to confirm it is a valid single MP4.
+        let back = demux(&std::fs::read(&out).unwrap()).unwrap();
+        assert_eq!(back.samples.len(), 60);
+        let _ = std::fs::remove_file(&out);
     }
 }

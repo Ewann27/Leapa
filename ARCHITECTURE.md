@@ -48,6 +48,16 @@
   `IpcEvent::EncoderFallback`. **Never silently stop recording.**
 - Audio device drop → QPC gap filler bridges the hole; soft-limiter before encode.
 
+## Encoder note (MF Sink Writer)
+
+- Encoding uses an MF **Sink Writer** with an H.264 output type + NV12 input type.
+- **`MF_LOW_LATENCY=1` is mandatory** — without it the hardware H.264 MFT rejects the
+  NV12 input type (`0xC00D36B4`) and nothing records. `MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS=1`
+  makes MF prefer the hardware encoder. Verified on AMD RX 9060 XT / Win10 19045.
+- Replay segments are short Sink Writer sessions (whole, independently playable MP4s).
+  Slice 4 stitches GOP-aligned segments **losslessly** by demuxing their AVCC samples
+  (no re-encode) and remuxing one continuous MP4 with summed sample durations.
+
 ## Known OS limitations (documented, not hidden)
 
 - Exclusive-fullscreen games bypass DWM: overlays may not composite; WGC may capture black.
