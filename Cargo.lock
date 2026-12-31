@@ -81,8 +81,11 @@ dependencies = [
 name = "encoder-mft"
 version = "0.1.0"
 dependencies = [
+ "capture-engine",
  "core-types",
+ "os-win",
  "thiserror",
+ "windows",
 ]
 
 [[package]]
