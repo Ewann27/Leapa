@@ -15,15 +15,18 @@
 use core_types::{EncoderConfig, EncoderVendor};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample,
-    IMFSinkWriter, MF_LOW_LATENCY, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AVG_BITRATE,
-    MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE,
-    MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE,
-    MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION,
-    MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION,
-    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
-    MFCreateSinkWriterFromURL, MFMediaType_Video, MFStartup, MFT_CATEGORY_VIDEO_ENCODER,
-    MFT_ENUM_FLAG_HARDWARE, MFT_REGISTER_TYPE_INFO, MFTEnumEx, MFVideoFormat_AV1,
-    MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    IMFSinkWriter, MF_LOW_LATENCY, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
+    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
+    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
+    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
+    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES,
+    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFAudioFormat_AAC,
+    MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
+    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
+    MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
+    MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{GUID, PCWSTR};
@@ -321,6 +324,214 @@ impl H264SinkWriter {
     }
 }
 
+/// Inclusive AAC-LC bitrate range accepted per audio track by the public API (kbps).
+pub const AAC_MIN_BITRATE_KBPS: u32 = 64;
+pub const AAC_MAX_BITRATE_KBPS: u32 = 320;
+
+/// The bitrates the in-box Windows Media Foundation AAC-LC encoder accepts for
+/// 48 kHz **stereo** (`SetInputMediaType` rejects everything else with
+/// `0xC00D36B4`). Measured on Win10 19045: 64/72/80/88/112/144/176/208/224/240/
+/// 256/288/320 are rejected; only these four open.
+pub const AAC_SUPPORTED_STEREO_BITRATES_KBPS: [u32; 4] = [96, 128, 160, 192];
+
+/// Validate a requested AAC track bitrate (64..=320 kbps); typed error otherwise.
+pub fn validate_aac_bitrate(kbps: u32) -> Result<u32, EncoderError> {
+    if (AAC_MIN_BITRATE_KBPS..=AAC_MAX_BITRATE_KBPS).contains(&kbps) {
+        Ok(kbps)
+    } else {
+        Err(EncoderError::Failed(format!(
+            "AAC bitrate {kbps} kbps out of range ({AAC_MIN_BITRATE_KBPS}..={AAC_MAX_BITRATE_KBPS})"
+        )))
+    }
+}
+
+/// Resolve a requested 64–320 kbps AAC bitrate to the nearest bitrate the in-box
+/// MF AAC-LC encoder actually accepts for 48 kHz stereo (ties go to the higher
+/// rate). Returns `(effective_kbps, exact)`. The encoder cannot go below 96 or
+/// above 192 kbps for stereo, so `exact` is false for those requests.
+pub fn nearest_supported_aac_bitrate(requested_kbps: u32) -> (u32, bool) {
+    let best = AAC_SUPPORTED_STEREO_BITRATES_KBPS
+        .iter()
+        .copied()
+        .min_by_key(|&b| (b.abs_diff(requested_kbps), std::cmp::Reverse(b)))
+        .unwrap_or(128);
+    (best, best == requested_kbps)
+}
+
+/// A running MF Sink Writer **AAC-LC** audio-only session, writing one `mp4a`
+/// track to its own small MP4 file ("audio sidecar").
+///
+/// The MP4 Sink Writer handles at most one audio + one video stream per file,
+/// so each audio source of a multi-track recording gets one of these per GOP
+/// segment; `replay-buffer::mp4::mux_multitrack` later merges the sidecars
+/// losslessly into the final multi-track MP4 (see Slice 2c).
+///
+/// Input is canonical 48 kHz stereo float32 (`MFAudioFormat_Float`); the Sink
+/// Writer's built-in AAC encoder emits AAC-LC frames. Timestamps are derived
+/// from the cumulative sample count so they stay monotonic and drift-free.
+pub struct AacTrackWriter {
+    sink: IMFSinkWriter,
+    stream: u32,
+    sample_rate: u32,
+    channels: u16,
+    samples_written: u64,
+    /// 100 ns timestamp of the next sample (exact integer carry, no per-block rounding).
+    next_time_100ns: i64,
+}
+
+impl AacTrackWriter {
+    /// Open `path` and configure an AAC-LC output + float32 PCM input stream.
+    /// `bitrate_kbps` must be within [`AAC_MIN_BITRATE_KBPS`, `AAC_MAX_BITRATE_KBPS`].
+    pub fn new(
+        path: &str,
+        bitrate_kbps: u32,
+        sample_rate: u32,
+        channels: u16,
+    ) -> Result<Self, EncoderError> {
+        validate_aac_bitrate(bitrate_kbps)?;
+        if sample_rate == 0 || channels == 0 {
+            return Err(EncoderError::Failed("bad audio format".into()));
+        }
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            MFStartup(MF_VERSION, 0).map_err(|e| EncoderError::MF(format!("MFStartup: {e}")))?;
+
+            let wide = utf16z(path);
+            // Audio-only sidecar: no MF_LOW_LATENCY / hardware transform attributes
+            // (those are the video H.264 sink-writer invariants).
+            let sink: IMFSinkWriter = MFCreateSinkWriterFromURL(
+                PCWSTR(wide.as_ptr()),
+                None::<&IMFByteStream>,
+                None::<&IMFAttributes>,
+            )
+            .map_err(|e| EncoderError::MF(format!("CreateSinkWriter(audio): {e}")))?;
+
+            // Output (AAC-LC) media type.
+            let out: IMFMediaType =
+                MFCreateMediaType().map_err(|e| EncoderError::MF(e.to_string()))?;
+            out.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            out.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_AAC)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            out.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            out.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            out.SetUINT32(&MF_MT_AUDIO_AVG_BYTES_PER_SECOND, bitrate_kbps * 1000 / 8)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            // 0x29 = AAC-LC (profile 2) with level indication 41; payload type 0 = raw AAC.
+            out.SetUINT32(&MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, 0x29)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            out.SetUINT32(&MF_MT_AAC_PAYLOAD_TYPE, 0)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+
+            let stream = sink
+                .AddStream(&out)
+                .map_err(|e| EncoderError::MF(format!("AddStream(audio): {e}")))?;
+
+            // Input: canonical 48 kHz stereo float32.
+            let inp: IMFMediaType =
+                MFCreateMediaType().map_err(|e| EncoderError::MF(e.to_string()))?;
+            inp.SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Audio)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            inp.SetGUID(&MF_MT_SUBTYPE, &MFAudioFormat_Float)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            inp.SetUINT32(&MF_MT_AUDIO_NUM_CHANNELS, channels as u32)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            inp.SetUINT32(&MF_MT_AUDIO_SAMPLES_PER_SECOND, sample_rate)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            inp.SetUINT32(&MF_MT_AUDIO_BITS_PER_SAMPLE, 32)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            inp.SetUINT32(&MF_MT_AUDIO_BLOCK_ALIGNMENT, channels as u32 * 4)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            inp.SetUINT32(
+                &MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
+                sample_rate * channels as u32 * 4,
+            )
+            .map_err(|e| EncoderError::MF(e.to_string()))?;
+
+            sink.SetInputMediaType(stream, &inp, None::<&IMFAttributes>)
+                .map_err(|e| EncoderError::MF(format!("SetInputMediaType(audio): {e}")))?;
+            sink.BeginWriting()
+                .map_err(|e| EncoderError::MF(format!("BeginWriting(audio): {e}")))?;
+
+            Ok(Self {
+                sink,
+                stream,
+                sample_rate,
+                channels,
+                samples_written: 0,
+                next_time_100ns: 0,
+            })
+        }
+    }
+
+    /// Push interleaved float32 PCM (`channels` samples per frame). Returns the
+    /// number of audio frames written. Timestamps come from the cumulative
+    /// frame count: `t = round(frames * 10_000_000 / sample_rate)` so block
+    /// boundaries never accumulate rounding error.
+    pub fn write_f32(&mut self, interleaved: &[f32]) -> Result<usize, EncoderError> {
+        let ch = self.channels as usize;
+        let frames = interleaved.len() / ch;
+        if frames == 0 {
+            return Ok(0);
+        }
+        let bytes = frames * ch * 4;
+        unsafe {
+            let sample: IMFSample =
+                MFCreateSample().map_err(|e| EncoderError::MF(e.to_string()))?;
+            let buffer: IMFMediaBuffer =
+                MFCreateMemoryBuffer(bytes as u32).map_err(|e| EncoderError::MF(e.to_string()))?;
+            let mut ptr: *mut u8 = std::ptr::null_mut();
+            buffer
+                .Lock(&mut ptr, None, None)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            std::ptr::copy_nonoverlapping(interleaved.as_ptr() as *const u8, ptr, bytes);
+            buffer
+                .SetCurrentLength(bytes as u32)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            buffer
+                .Unlock()
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            sample
+                .AddBuffer(&buffer)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+
+            let time = self.next_time_100ns;
+            let total_frames = self.samples_written + frames as u64;
+            let next = ((total_frames as u128 * 10_000_000u128) / self.sample_rate as u128) as i64;
+            sample
+                .SetSampleTime(time)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+            sample
+                .SetSampleDuration(next - time)
+                .map_err(|e| EncoderError::MF(e.to_string()))?;
+
+            self.sink
+                .WriteSample(self.stream, &sample)
+                .map_err(|e| EncoderError::Failed(format!("WriteSample(audio): {e}")))?;
+            self.samples_written = total_frames;
+            self.next_time_100ns = next;
+            Ok(frames)
+        }
+    }
+
+    /// Audio frames fed so far.
+    pub fn frames_written(&self) -> u64 {
+        self.samples_written
+    }
+
+    /// Flush + close the sidecar MP4. After this the file is a playable AAC track.
+    pub fn finish(self) -> Result<u64, EncoderError> {
+        unsafe {
+            self.sink
+                .Finalize()
+                .map_err(|e| EncoderError::Failed(format!("Finalize(audio): {e}")))?;
+        }
+        Ok(self.samples_written)
+    }
+}
+
 fn pack_wh(w: u32, h: u32) -> u64 {
     ((w as u64) << 32) | (h as u64)
 }
@@ -336,6 +547,21 @@ fn utf16z(s: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn aac_bitrate_validation_and_nearest_supported() {
+        assert!(validate_aac_bitrate(64).is_ok());
+        assert!(validate_aac_bitrate(320).is_ok());
+        assert!(validate_aac_bitrate(63).is_err());
+        assert!(validate_aac_bitrate(321).is_err());
+        assert_eq!(nearest_supported_aac_bitrate(64), (96, false));
+        assert_eq!(nearest_supported_aac_bitrate(96), (96, true));
+        assert_eq!(nearest_supported_aac_bitrate(112), (128, false)); // tie -> higher
+        assert_eq!(nearest_supported_aac_bitrate(128), (128, true));
+        assert_eq!(nearest_supported_aac_bitrate(160), (160, true));
+        assert_eq!(nearest_supported_aac_bitrate(192), (192, true));
+        assert_eq!(nearest_supported_aac_bitrate(320), (192, false));
+    }
 
     #[test]
     fn auto_chain_ends_in_software() {

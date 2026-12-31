@@ -19,6 +19,7 @@ windows = { workspace = true, features = [
 [dev-dependencies]
 capture-engine = { path = "../capture-engine" }
 os-win = { workspace = true }
+replay-buffer = { path = "../replay-buffer" }
 
 # Slice deps:
 # windows = { workspace = true }

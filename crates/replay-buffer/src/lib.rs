@@ -2,9 +2,14 @@
 //! Compressed, GOP-aligned ring of encoded MP4 **segments** (each a short MF Sink
 //! Writer session). Supports `Ram` (zero disk wear), `Disk` (temp files) and
 //! `Hybrid` (RAM up to a cap, then spill oldest to disk). A rolling window of
-//! 10 s–10 m is kept; **bookmarks pin their segments against eviction**. Export
+//! 10 s-10 m is kept; **bookmarks pin their segments against eviction**. Export
 //! stitches the ring **losslessly** (no re-encode) into one continuous, playable
 //! MP4 with monotonic timestamps and no frame gap at segment boundaries.
+//!
+//! Slice 2c: a segment may also carry **per-track audio sidecars** (one AAC-LC
+//! `mp4a` MP4 per audio source per GOP). Export merges the video track and every
+//! audio track into one multi-track faststart MP4 (video track 1, audio tracks
+//! 2..N+1) without re-encoding anything.
 
 pub mod mp4;
 
@@ -12,7 +17,7 @@ use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 
 use core_types::BufferMode;
-use mp4::{Sample, VideoParams, demux, mux};
+use mp4::{AudioParams, Sample, VideoParams, demux, demux_audio_tracks, mux_multitrack};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BufferError {
@@ -24,6 +29,8 @@ pub enum BufferError {
     Io(#[from] std::io::Error),
     #[error("mp4 error: {0}")]
     Mp4(#[from] mp4::Mp4Error),
+    #[error("audio track count mismatch: ring has {expected}, segment has {got}")]
+    TrackMismatch { expected: usize, got: usize },
 }
 
 /// Ring configuration.
@@ -58,7 +65,28 @@ enum SegmentData {
     Disk(PathBuf),
 }
 
-/// One GOP-aligned encoded segment.
+impl SegmentData {
+    fn bytes(&self) -> Result<Vec<u8>, std::io::Error> {
+        match self {
+            SegmentData::Ram(b) => Ok(b.clone()),
+            SegmentData::Disk(p) => std::fs::read(p),
+        }
+    }
+    fn ram_len(&self) -> usize {
+        match self {
+            SegmentData::Ram(b) => b.len(),
+            SegmentData::Disk(_) => 0,
+        }
+    }
+    fn remove(&self) {
+        if let SegmentData::Disk(p) = self {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// One GOP-aligned encoded segment: the video MP4 plus zero or more per-track
+/// audio sidecars (AAC-LC `mp4a` MP4s, one per audio source, same order).
 #[derive(Debug, Clone)]
 pub struct Segment {
     pub id: u64,
@@ -66,6 +94,14 @@ pub struct Segment {
     pub duration_us: i64,
     pub pinned: bool,
     data: SegmentData,
+    audio: Vec<SegmentData>,
+}
+
+impl Segment {
+    /// Number of audio tracks carried by this segment.
+    pub fn audio_tracks(&self) -> usize {
+        self.audio.len()
+    }
 }
 
 /// Statistics returned by [`ReplayRing::export`].
@@ -75,6 +111,10 @@ pub struct ExportStats {
     pub total_samples: usize,
     pub keyframes: usize,
     pub total_duration_us: i64,
+    /// Number of audio tracks merged into the exported MP4.
+    pub audio_tracks: usize,
+    /// Total audio frames (AAC access units) across all tracks.
+    pub audio_samples: usize,
 }
 
 pub struct ReplayRing {
@@ -116,50 +156,95 @@ impl ReplayRing {
     pub fn total_bytes(&self) -> usize {
         self.segments
             .iter()
-            .map(|s| match &s.data {
-                SegmentData::Ram(b) => b.len(),
-                SegmentData::Disk(_) => 0,
-            })
+            .map(|s| s.data.ram_len() + s.audio.iter().map(|a| a.ram_len()).sum::<usize>())
             .sum()
     }
 
-    /// Add a freshly encoded segment (its MP4 bytes). Applies mode placement,
-    /// hybrid spill, and window/byte eviction (never evicting pinned segments).
+    /// Number of audio sidecars per segment carried by the ring (0 = video only).
+    pub fn audio_track_count(&self) -> usize {
+        self.segments.front().map(|s| s.audio.len()).unwrap_or(0)
+    }
+
+    /// Add a freshly encoded video-only segment (its MP4 bytes). Applies mode
+    /// placement, hybrid spill, and window/byte eviction (never evicting pinned
+    /// segments).
     pub fn push(&mut self, mp4: Vec<u8>, duration_us: i64) -> Result<u64, BufferError> {
+        self.push_multitrack(mp4, Vec::new(), duration_us)
+    }
+
+    /// Add a freshly encoded segment with per-track AAC audio sidecars (each a
+    /// small `mp4a` MP4, one per audio source, in final track order). Every
+    /// segment in a ring must carry the same number of audio tracks.
+    pub fn push_multitrack(
+        &mut self,
+        mp4: Vec<u8>,
+        audio_sidecars: Vec<Vec<u8>>,
+        duration_us: i64,
+    ) -> Result<u64, BufferError> {
+        if let Some(front) = self.segments.front() {
+            let expected = front.audio.len();
+            if expected != audio_sidecars.len() {
+                return Err(BufferError::TrackMismatch {
+                    expected,
+                    got: audio_sidecars.len(),
+                });
+            }
+        }
         let id = self.next_id;
         self.next_id += 1;
         let start = self.next_start_us;
         self.next_start_us += duration_us;
 
-        let size = mp4.len();
-        let data = match self.cfg.mode {
-            BufferMode::Ram => SegmentData::Ram(mp4),
-            BufferMode::Disk => SegmentData::Disk(self.write_disk_file(id, &mp4)?),
-            BufferMode::Hybrid => {
-                if self.ram_bytes + size <= self.cfg.hybrid_ram_cap_bytes {
-                    SegmentData::Ram(mp4)
-                } else {
-                    SegmentData::Disk(self.write_disk_file(id, &mp4)?)
-                }
-            }
-        };
-        if matches!(data, SegmentData::Ram(_)) {
-            self.ram_bytes += size;
+        let data = self.store(id, None, &mp4)?;
+        let mut audio = Vec::with_capacity(audio_sidecars.len());
+        for (k, sidecar) in audio_sidecars.iter().enumerate() {
+            audio.push(self.store(id, Some(k), sidecar)?);
         }
+        self.ram_bytes += data.ram_len() + audio.iter().map(|a| a.ram_len()).sum::<usize>();
         self.segments.push_back(Segment {
             id,
             start_us: start,
             duration_us,
             pinned: false,
             data,
+            audio,
         });
         self.enforce_limits();
         Ok(id)
     }
 
-    fn write_disk_file(&self, id: u64, mp4: &[u8]) -> Result<PathBuf, std::io::Error> {
+    /// Place bytes in RAM or on disk per the ring mode (`None` = video payload,
+    /// `Some(k)` = audio sidecar track k).
+    fn store(
+        &self,
+        id: u64,
+        track: Option<usize>,
+        bytes: &[u8],
+    ) -> Result<SegmentData, std::io::Error> {
+        let to_disk = match self.cfg.mode {
+            BufferMode::Ram => false,
+            BufferMode::Disk => true,
+            BufferMode::Hybrid => self.ram_bytes + bytes.len() > self.cfg.hybrid_ram_cap_bytes,
+        };
+        if to_disk {
+            Ok(SegmentData::Disk(self.write_disk_file(id, track, bytes)?))
+        } else {
+            Ok(SegmentData::Ram(bytes.to_vec()))
+        }
+    }
+
+    fn write_disk_file(
+        &self,
+        id: u64,
+        track: Option<usize>,
+        mp4: &[u8],
+    ) -> Result<PathBuf, std::io::Error> {
         std::fs::create_dir_all(&self.cfg.disk_dir)?;
-        let path = self.cfg.disk_dir.join(format!("leapa_seg_{id}.mp4"));
+        let name = match track {
+            None => format!("leapa_seg_{id}.mp4"),
+            Some(k) => format!("leapa_seg_{id}_a{k}.mp4"),
+        };
+        let path = self.cfg.disk_dir.join(name);
         std::fs::write(&path, mp4)?;
         Ok(path)
     }
@@ -184,11 +269,12 @@ impl ReplayRing {
 
     fn remove_front(&mut self, idx: usize) {
         if let Some(s) = self.segments.remove(idx) {
-            match &s.data {
-                SegmentData::Ram(b) => self.ram_bytes = self.ram_bytes.saturating_sub(b.len()),
-                SegmentData::Disk(p) => {
-                    let _ = std::fs::remove_file(p);
-                }
+            self.ram_bytes = self.ram_bytes.saturating_sub(
+                s.data.ram_len() + s.audio.iter().map(|a| a.ram_len()).sum::<usize>(),
+            );
+            s.data.remove();
+            for a in &s.audio {
+                a.remove();
             }
         }
     }
@@ -204,15 +290,22 @@ impl ReplayRing {
                     i += 1;
                     continue;
                 }
-                if let SegmentData::Ram(_) = self.segments[i].data {
-                    let bytes = match &self.segments[i].data {
-                        SegmentData::Ram(b) => b.clone(),
-                        _ => unreachable!(),
-                    };
+                if let SegmentData::Ram(b) = &self.segments[i].data {
+                    let bytes = b.clone();
                     let id = self.segments[i].id;
-                    if let Ok(path) = self.write_disk_file(id, &bytes) {
+                    if let Ok(path) = self.write_disk_file(id, None, &bytes) {
                         self.ram_bytes -= bytes.len();
                         self.segments[i].data = SegmentData::Disk(path);
+                    }
+                }
+                for k in 0..self.segments[i].audio.len() {
+                    if let SegmentData::Ram(b) = &self.segments[i].audio[k] {
+                        let bytes = b.clone();
+                        let id = self.segments[i].id;
+                        if let Ok(path) = self.write_disk_file(id, Some(k), &bytes) {
+                            self.ram_bytes -= bytes.len();
+                            self.segments[i].audio[k] = SegmentData::Disk(path);
+                        }
                     }
                 }
                 i += 1;
@@ -230,10 +323,12 @@ impl ReplayRing {
         }
     }
 
-    /// Losslessly stitch all buffered segments into one playable MP4 at `out_path`.
+    /// Losslessly stitch all buffered segments into one playable MP4 at `out_path`
+    /// (multi-track when the segments carry audio sidecars; faststart in both cases).
     pub fn export(&self, out_path: &Path) -> Result<ExportStats, BufferError> {
         let params = self.merge()?;
-        let bytes = mux(&params);
+        let audio = self.merge_audio()?;
+        let bytes = mux_multitrack(&params, &audio);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -249,6 +344,8 @@ impl ReplayRing {
                 .sum::<i64>()
                 * 1_000_000)
                 / params.timescale.max(1) as i64,
+            audio_tracks: audio.len(),
+            audio_samples: audio.iter().map(|a| a.samples.len()).sum(),
         })
     }
 
@@ -261,10 +358,7 @@ impl ReplayRing {
         }
         let mut merged: Option<VideoParams> = None;
         for seg in &self.segments {
-            let bytes = match &seg.data {
-                SegmentData::Ram(b) => b.clone(),
-                SegmentData::Disk(p) => std::fs::read(p)?,
-            };
+            let bytes = seg.data.bytes()?;
             let vp = demux(&bytes)?;
             match &mut merged {
                 None => merged = Some(vp),
@@ -284,6 +378,60 @@ impl ReplayRing {
         }
         let params = merged.unwrap();
         Ok(params)
+    }
+
+    /// Demux + merge the audio sidecars of every segment, one [`AudioParams`] per
+    /// audio track (in track order). Returns an empty vec for a video-only ring.
+    /// Each track's `entry` (`mp4a` + `esds`) is taken from the first segment and
+    /// must match in later segments; samples are appended in segment order with
+    /// durations rescaled onto the track's common timescale.
+    pub fn merge_audio(&self) -> Result<Vec<AudioParams>, BufferError> {
+        if self.segments.is_empty() {
+            return Err(BufferError::Empty);
+        }
+        let n_tracks = self.segments[0].audio.len();
+        if n_tracks == 0 {
+            return Ok(Vec::new());
+        }
+        let mut merged: Vec<AudioParams> = Vec::with_capacity(n_tracks);
+        for seg in &self.segments {
+            if seg.audio.len() != n_tracks {
+                return Err(BufferError::TrackMismatch {
+                    expected: n_tracks,
+                    got: seg.audio.len(),
+                });
+            }
+            for k in 0..n_tracks {
+                let bytes = seg.audio[k].bytes()?;
+                let tracks = demux_audio_tracks(&bytes)?;
+                let ap = tracks.into_iter().next().ok_or_else(|| {
+                    BufferError::Mp4(mp4::Mp4Error::Unsupported(
+                        "audio sidecar has no soun track".into(),
+                    ))
+                })?;
+                if merged.len() == k {
+                    merged.push(ap);
+                    continue;
+                }
+                let acc = &mut merged[k];
+                if acc.entry != ap.entry {
+                    return Err(BufferError::Mp4(mp4::Mp4Error::Unsupported(format!(
+                        "audio track {k}: mp4a/esds entry changes across segments"
+                    ))));
+                }
+                let scale = ap.timescale.max(1);
+                let common = acc.timescale.max(1);
+                for s in ap.samples {
+                    let d = (s.duration as u64 * common as u64 / scale as u64).max(1) as u32;
+                    acc.samples.push(Sample {
+                        data: s.data,
+                        duration: d,
+                        is_sync: s.is_sync,
+                    });
+                }
+            }
+        }
+        Ok(merged)
     }
 }
 
@@ -333,7 +481,51 @@ mod tests {
                 })
                 .collect(),
         };
-        mux(&params)
+        mux_multitrack(&params, &[])
+    }
+
+    /// Build an audio-sidecar MP4 (one mp4a track) via the multi-track muxer with
+    /// a throwaway video track; `demux_audio_tracks` ignores non-`soun` tracks.
+    fn audio_sidecar(tag: u8, frames: usize, seq_base: u8) -> Vec<u8> {
+        let dummy_video = VideoParams {
+            timescale: 30,
+            width: 16,
+            height: 16,
+            entry_type: *b"avc1",
+            avcc: mp4::box_of(
+                b"avcC",
+                &[0x01, 0x42, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x42],
+            ),
+            samples: vec![Sample {
+                data: vec![0, 0, 0, 2, 0x65, 0],
+                duration: 1,
+                is_sync: true,
+            }],
+        };
+        let mut entry_body = vec![0u8; 28];
+        entry_body[0] = tag;
+        let audio = AudioParams {
+            timescale: 48_000,
+            entry: mp4::box_of(b"mp4a", &entry_body),
+            samples: (0..frames)
+                .map(|i| Sample {
+                    data: vec![tag, seq_base, i as u8, 0x00],
+                    duration: 1024,
+                    is_sync: true,
+                })
+                .collect(),
+        };
+        mux_multitrack(&dummy_video, &[audio])
+    }
+
+    fn ram_ring() -> ReplayRing {
+        ReplayRing::new(BufferConfig {
+            mode: BufferMode::Ram,
+            window_seconds: 600,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: std::env::temp_dir(),
+        })
     }
 
     #[test]
@@ -393,9 +585,110 @@ mod tests {
         let stats = ring.export(&out).unwrap();
         assert_eq!(stats.total_samples, 60);
         assert_eq!(stats.segments, 2);
+        assert_eq!(stats.audio_tracks, 0);
         // Re-demux the stitched file to confirm it is a valid single MP4.
         let back = demux(&std::fs::read(&out).unwrap()).unwrap();
         assert_eq!(back.samples.len(), 60);
         let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn multitrack_export_merges_audio_sidecars_in_track_and_segment_order() {
+        let dir = std::env::temp_dir();
+        let mut ring = ram_ring();
+        // 2 segments, each with 30 video frames and 2 audio tracks (2 and 1 AAC frames).
+        ring.push_multitrack(
+            seg_bytes(30),
+            vec![audio_sidecar(0xA0, 2, 0x10), audio_sidecar(0xB0, 1, 0x20)],
+            1_000_000,
+        )
+        .unwrap();
+        ring.push_multitrack(
+            seg_bytes(30),
+            vec![audio_sidecar(0xA0, 2, 0x30), audio_sidecar(0xB0, 1, 0x40)],
+            1_000_000,
+        )
+        .unwrap();
+        assert_eq!(ring.audio_track_count(), 2);
+
+        let merged_audio = ring.merge_audio().unwrap();
+        assert_eq!(merged_audio.len(), 2);
+        assert_eq!(merged_audio[0].samples.len(), 4);
+        assert_eq!(merged_audio[1].samples.len(), 2);
+        // Track 0 segment 1 samples follow segment 0 samples without a gap.
+        assert_eq!(merged_audio[0].samples[0].data, vec![0xA0, 0x10, 0, 0]);
+        assert_eq!(merged_audio[0].samples[3].data, vec![0xA0, 0x30, 1, 0]);
+        assert_eq!(merged_audio[1].samples[1].data, vec![0xB0, 0x40, 0, 0]);
+        // Durations are continuous (all 1024 here).
+        let total: u64 = merged_audio[0]
+            .samples
+            .iter()
+            .map(|s| s.duration as u64)
+            .sum();
+        assert_eq!(total, 4 * 1024);
+
+        let out = dir.join("leapa_ring_multitrack_test.mp4");
+        let stats = ring.export(&out).unwrap();
+        assert_eq!(stats.segments, 2);
+        assert_eq!(stats.total_samples, 60);
+        assert_eq!(stats.audio_tracks, 2);
+        assert_eq!(stats.audio_samples, 6);
+
+        let bytes = std::fs::read(&out).unwrap();
+        let txt = String::from_utf8_lossy(&bytes);
+        assert!(
+            txt.find("moov").unwrap() < txt.find("mdat").unwrap(),
+            "faststart"
+        );
+        let v = demux(&bytes).unwrap();
+        assert_eq!(v.samples.len(), 60);
+        let tracks = demux_audio_tracks(&bytes).unwrap();
+        assert_eq!(tracks.len(), 2);
+        assert_eq!(tracks[0].samples.len(), 4);
+        assert_eq!(tracks[1].samples.len(), 2);
+        assert_eq!(tracks[0].samples[0].data, merged_audio[0].samples[0].data);
+        assert_eq!(tracks[1].samples[1].data, merged_audio[1].samples[1].data);
+        let _ = std::fs::remove_file(&out);
+    }
+
+    #[test]
+    fn push_multitrack_rejects_track_count_mismatch() {
+        let mut ring = ram_ring();
+        ring.push_multitrack(seg_bytes(30), vec![audio_sidecar(1, 1, 0)], 1_000_000)
+            .unwrap();
+        let err = ring.push_multitrack(seg_bytes(30), Vec::new(), 1_000_000);
+        assert!(matches!(
+            err,
+            Err(BufferError::TrackMismatch {
+                expected: 1,
+                got: 0
+            })
+        ));
+    }
+
+    #[test]
+    fn disk_mode_keeps_audio_sidecars_on_disk_and_cleans_up() {
+        let dir = std::env::temp_dir().join("leapa_ring_disk_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ring = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Disk,
+            window_seconds: 2,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: dir.clone(),
+        });
+        ring.push_multitrack(seg_bytes(30), vec![audio_sidecar(1, 1, 0)], 1_000_000)
+            .unwrap();
+        assert_eq!(ring.total_bytes(), 0, "disk segments do not count as RAM");
+        let merged_audio = ring.merge_audio().unwrap();
+        assert_eq!(merged_audio[0].samples.len(), 1);
+        // evict: push 3 x 1s into a 2s window -> oldest segment (id 0) removed with files
+        ring.push_multitrack(seg_bytes(30), vec![audio_sidecar(1, 1, 0)], 1_000_000)
+            .unwrap();
+        ring.push_multitrack(seg_bytes(30), vec![audio_sidecar(1, 1, 0)], 1_000_000)
+            .unwrap();
+        assert!(!dir.join("leapa_seg_0.mp4").exists());
+        assert!(!dir.join("leapa_seg_0_a0.mp4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

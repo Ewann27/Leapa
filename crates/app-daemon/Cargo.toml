@@ -19,6 +19,7 @@ path = "src/bin/replay_cli.rs"
 core-types = { workspace = true }
 os-win = { workspace = true }
 capture-engine = { path = "../capture-engine" }
+audio-engine = { path = "../audio-engine" }
 encoder-mft = { path = "../encoder-mft" }
 replay-buffer = { path = "../replay-buffer" }
 thiserror = { workspace = true }

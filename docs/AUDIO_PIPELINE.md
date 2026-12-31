@@ -54,6 +54,71 @@ play anything); `--tone --exclude 4` exercises "Everything Else",
 `--tone --exclude self --expect-silence` proves the target tree is excluded,
 `--mic --gain 100` probes the default microphone (gain step + on/off toggle).
 
+## Multi-track AAC-LC MP4 (Slice 2c)
+
+Every recording is one MP4 with a video track plus **N separate AAC-LC audio
+tracks** (48 kHz stereo, one per audio source):
+
+| MP4 track | Content |
+|-----------|---------|
+| 1 | Video (H.264 / HEVC) |
+| 2 | Audio track 0 — active game / app (`INCLUDE_TARGET_PROCESS_TREE` on a root PID), or the first active session when no game is detected |
+| 3..N+1 | Further discovered / selected apps (`INCLUDE`, one root PID each) |
+| optional | "Everything Else" (`EXCLUDE_TARGET_PROCESS_TREE` on the game's tree) — only when explicitly requested, as an alternative to per-app tracks so nothing is captured twice |
+| last | Microphone (gain 0–200 %, soft limiter, mute toggle) |
+
+How it is produced:
+
+- Each GOP segment is encoded exactly like before for video (`H264SinkWriter`),
+  and every audio track gets its own audio-only AAC-LC **sidecar MP4** for that
+  segment (`encoder-mft::AacTrackWriter`, MF Sink Writer, `mp4a` + `esds`).
+- The ring stores the video segment + its audio sidecars together (eviction,
+  RAM/Disk/Hybrid placement and bookmarks cover all of them).
+- Export stitches video and every audio track **losslessly** (no re-encode):
+  `replay-buffer::mp4::mux_multitrack` concatenates each track's samples in
+  segment order into one faststart MP4 (`moov` before `mdat`), video first,
+  track ids 1..N+1.
+- Audio frames sit on a grid locked to the video: after `F` video frames the
+  audio tracks hold `round(F * 48000 / (fps * 1024))` AAC frames (1024 samples
+  each), so the audio duration matches the video duration within half an AAC
+  frame and never drifts across segments. Missing samples are zero-filled;
+  surplus stays buffered for the next segment.
+- Bitrate: the CLI accepts `--audio-bitrate 64..320` kbps per track; the in-box
+  MF AAC-LC encoder only accepts **96 / 128 / 160 / 192 kbps** for 48 kHz stereo
+  (other values fail with `0xC00D36B4`), so the request is mapped to the nearest
+  supported rate and the effective rate is printed.
+
+### CLI (`replay_cli`)
+
+```text
+--audio auto|off          auto-discover active sessions as INCLUDE tracks (default off)
+--audio-pid <p[,p..]>     explicit INCLUDE root PIDs, in final audio-track order
+--audio-exclude <pid>     add an "Everything Else" EXCLUDE track (all audio except that tree)
+--mic on|off              add the microphone as the LAST audio track (default off)
+--mic-gain <pct>          microphone gain 0..200 % (default 100)
+--audio-bitrate <kbps>    AAC-LC bitrate per track 64..320 (default 192)
+```
+
+Example (two apps + mic):
+
+```text
+replay_cli --seconds 12 --fps 30 --bitrate 8000 --gop 2 --mode ram --out D:\leapa-test \
+  --audio-pid <pidA>,<pidB> --mic on --mic-gain 100 --audio-bitrate 192
+```
+
+### Verifying the tracks
+
+- `cargo run -p replay-buffer --example inspect_multitrack -- <file.mp4>` prints
+  the faststart layout, the video track, and every `mp4a` track (sample count,
+  duration, `esds` present).
+- `cargo run -p encoder-mft --example decode_tracks -- <file.mp4>` decodes each
+  audio stream through the MF Source Reader and prints RMS / peak / zero-crossing
+  frequency per stream (distinct tones/levels prove the tracks are isolated).
+- VLC: open the file, menu **Audio → Audio Track** lists "Track 1", "Track 2",
+  ... in MP4 audio-track order (here audio track 0 = Track 1, etc.); pick one —
+  only that track is audible. `Media Information → Codec Details` shows one
+  stream per track (AAC, 48000 Hz, stereo).
+
 ## Failure handling
 
 - Device disconnect → re-enumerate, fall back to default render device, emit

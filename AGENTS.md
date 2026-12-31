@@ -163,6 +163,46 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   440 Hz sine in-process and captures it), `--tone --exclude 4` (Everything Else),
   `--tone --exclude self --expect-silence`, `--mic --gain 100`, `--list`.
 
+## CRITICAL multi-track AAC / MP4 invariants (Slice 2c, verified on AMD RX 9060 XT / Win10 19045)
+
+- The MF MP4 Sink Writer takes at most one audio + one video stream per file, so every
+  audio track is encoded into its own audio-only AAC-LC sidecar MP4 per GOP segment
+  (`encoder-mft::AacTrackWriter`: output `MFAudioFormat_AAC`, 48 kHz stereo,
+  `MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION = 0x29`, payload type 0 (raw); input
+  `MFAudioFormat_Float`, 48 kHz stereo; timestamps from the cumulative sample count).
+  The empty-sink `Finalize` guard applies to the AAC writers too.
+- MF's in-box AAC-LC encoder accepts exactly **96 / 128 / 160 / 192 kbps** for 48 kHz
+  stereo; every other value in 64..320 is rejected by `SetInputMediaType` with
+  `0xC00D36B4` (measured). `nearest_supported_aac_bitrate()` maps a 64..320 request to
+  the nearest supported rate; the CLI prints the effective rate.
+- The sidecar MP4 MF writes has `moov` at EOF (not faststart), an 84-byte `mp4a` sample
+  entry containing `esds`, no `edts`/`elst`, timescale 48000, `stts` entries of 1024,
+  and emits exactly N AAC frames for N*1024 input samples (no padding / delay list).
+- `replay-buffer::mp4::mux_multitrack(video, &[audio...])` writes `ftyp` -> `moov` ->
+  `mdat` (faststart). `mdat` layout: all video samples first, then each audio track's
+  samples contiguously; every track is ONE chunk whose `stco` points into `mdat`; audio
+  sample entries (`mp4a` + `esds`) are copied VERBATIM from the sidecars; audio `tkhd`
+  duration is rescaled to the movie (video) timescale; `alternate_group = 0` so every
+  audio track is independently selectable; empty audio tracks are skipped.
+- Ring segment = video MP4 + per-track audio sidecar bytes (same count in every
+  segment, else `BufferError::TrackMismatch`); eviction, disk spill and cleanup apply to
+  sidecars too. `merge_audio` concatenates sidecar samples per track and rejects a
+  sidecar whose `mp4a`/`esds` entry changes between segments.
+- AAC frame grid: per segment the CLI encodes audio up to
+  `round(video_frames_total * 48000 / (fps * 1024))` AAC frames (1024 samples each).
+  `audio_fed[k]` is the CUMULATIVE samples already encoded for track k — never compare a
+  fresh per-segment writer's frame count against the cumulative target (that re-encodes
+  all prior audio every segment). Deficit is zero-padded, surplus stays pending for the
+  next segment; a zero-need segment gets one 1024-sample frame so no AAC sink is ever
+  finalized empty.
+- `windows` 0.101 `IMFSourceReader` needs a FRESH reader per audio stream: after one
+  stream hits ENDOFSTREAM, a reused reader returns ENDOFSTREAM for the other streams
+  without decoding them.
+- Live verification (`D:\leapa-test`): 12 s @30fps, 6 GOP segments -> 1 video trak
+  (1920x1080, 360 frames, 12.000 s) + 3 `mp4a` traks (563 frames each = 12.011 s),
+  faststart, and MF Source Reader decodes the 440 Hz tone / 660 Hz tone / mic as
+  separate streams.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:
