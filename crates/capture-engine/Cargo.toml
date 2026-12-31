@@ -10,9 +10,17 @@ publish.workspace = true
 [dependencies]
 core-types = { workspace = true }
 thiserror = { workspace = true }
-# os-win = { workspace = true }     # slice: monitor/adapter resolution
-# tracing = { workspace = true }
-# serde = { workspace = true }
+windows = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D11",
+] }
+
+[dev-dependencies]
+os-win = { workspace = true }
+png = "0.17"
 
 # Slice deps (enable with the windows bindings):
 # windows = { workspace = true }
