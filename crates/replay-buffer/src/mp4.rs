@@ -243,7 +243,9 @@ fn fullbox(ty: &[u8; 4], version: u8, flags: u32, payload: &[u8]) -> Vec<u8> {
     box_of(ty, &body)
 }
 
-/// Remux H.264 samples into one continuous, playable MP4.
+/// Remux H.264 samples into one continuous, playable, **faststart** MP4
+/// (`ftyp` → `moov` → `mdat`, so the sample table precedes the media data and
+/// the file scrubs/streams without a full download).
 pub fn mux(params: &VideoParams) -> Vec<u8> {
     let ts = params.timescale.max(1);
     let total_dur: u64 = params.samples.iter().map(|s| s.duration as u64).sum();
@@ -259,209 +261,214 @@ pub fn mux(params: &VideoParams) -> Vec<u8> {
     ftyp_body.extend_from_slice(b"isomiso2avc1mp41");
     let ftyp = box_of(b"ftyp", &ftyp_body);
 
-    // mdat data offset = ftyp + 8 (mdat header)
-    let mdat_data_off = ftyp.len() + 8;
+    // Build `moov` as a function of the final mdat-data offset so `stco` is
+    // correct. The `stco` entry is a fixed 4-byte value, so `moov`'s length is
+    // identical regardless of the offset value — build once to measure, then
+    // rebuild with the real offset.
+    let build_moov = |mdat_off: usize| -> Vec<u8> {
+        // --- stbl ---
+        // stsd (avc1 entry + avcC)
+        let mut avc1 = Vec::new();
+        avc1.extend_from_slice(&[0u8; 6]); // reserved
+        push_u16(&mut avc1, 1); // data_reference_index
+        avc1.extend_from_slice(&[0u8; 16]); // pre_defined/reserved (matches MF's 16-byte layout)
+        push_u16(&mut avc1, params.width);
+        push_u16(&mut avc1, params.height);
+        push_u32(&mut avc1, 0x0048_0000); // horiz 72dpi
+        push_u32(&mut avc1, 0x0048_0000); // vert 72dpi
+        push_u32(&mut avc1, 0); // reserved
+        push_u16(&mut avc1, 1); // frame_count
+        let mut name = [0u8; 32];
+        name[0] = 5;
+        name[1..6].copy_from_slice(b"Leapa");
+        avc1.extend_from_slice(&name);
+        push_u16(&mut avc1, 0x0018); // depth
+        push_u16(&mut avc1, 0xFFFF); // pre_defined = -1
+        avc1.extend_from_slice(&params.avcc);
+        let avc1_box = box_of(b"avc1", &avc1);
 
-    // --- stbl ---
-    // stsd (avc1 entry + avcC)
-    let mut avc1 = Vec::new();
-    avc1.extend_from_slice(&[0u8; 6]); // reserved
-    push_u16(&mut avc1, 1); // data_reference_index
-    avc1.extend_from_slice(&[0u8; 16]); // pre_defined/reserved (matches MF's 16-byte layout)
-    push_u16(&mut avc1, params.width);
-    push_u16(&mut avc1, params.height);
-    push_u32(&mut avc1, 0x0048_0000); // horiz 72dpi
-    push_u32(&mut avc1, 0x0048_0000); // vert 72dpi
-    push_u32(&mut avc1, 0); // reserved
-    push_u16(&mut avc1, 1); // frame_count
-    let mut name = [0u8; 32];
-    name[0] = 5;
-    name[1..6].copy_from_slice(b"Leapa");
-    avc1.extend_from_slice(&name);
-    push_u16(&mut avc1, 0x0018); // depth
-    push_u16(&mut avc1, 0xFFFF); // pre_defined = -1
-    avc1.extend_from_slice(&params.avcc);
-    let avc1_box = box_of(b"avc1", &avc1);
+        let mut stsd = Vec::new();
+        push_u32(&mut stsd, 1); // entry_count
+        stsd.extend_from_slice(&avc1_box);
+        let stsd = fullbox(b"stsd", 0, 0, &stsd);
 
-    let mut stsd = Vec::new();
-    push_u32(&mut stsd, 1); // entry_count
-    stsd.extend_from_slice(&avc1_box);
-    let stsd = fullbox(b"stsd", 0, 0, &stsd);
-
-    // stts (run-length)
-    let mut stts_body = Vec::new();
-    let mut entries: Vec<(u32, u32)> = Vec::new();
-    for s in &params.samples {
-        if let Some(last) = entries.last_mut()
-            && last.1 == s.duration
-        {
-            last.0 += 1;
-            continue;
+        // stts (run-length)
+        let mut stts_body = Vec::new();
+        let mut entries: Vec<(u32, u32)> = Vec::new();
+        for s in &params.samples {
+            if let Some(last) = entries.last_mut()
+                && last.1 == s.duration
+            {
+                last.0 += 1;
+                continue;
+            }
+            entries.push((1, s.duration));
         }
-        entries.push((1, s.duration));
-    }
-    push_u32(&mut stts_body, entries.len() as u32);
-    for (c, d) in &entries {
-        push_u32(&mut stts_body, *c);
-        push_u32(&mut stts_body, *d);
-    }
-    let stts = fullbox(b"stts", 0, 0, &stts_body);
-
-    // stss (sync samples, 1-based)
-    let syncs: Vec<u32> = params
-        .samples
-        .iter()
-        .enumerate()
-        .filter(|(_, s)| s.is_sync)
-        .map(|(i, _)| i as u32 + 1)
-        .collect();
-    let stss = if syncs.len() == params.samples.len() {
-        Vec::new() // all sync => omit
-    } else {
-        let mut b = Vec::new();
-        push_u32(&mut b, syncs.len() as u32);
-        for s in &syncs {
-            push_u32(&mut b, *s);
+        push_u32(&mut stts_body, entries.len() as u32);
+        for (c, d) in &entries {
+            push_u32(&mut stts_body, *c);
+            push_u32(&mut stts_body, *d);
         }
-        fullbox(b"stss", 0, 0, &b)
-    };
+        let stts = fullbox(b"stts", 0, 0, &stts_body);
 
-    // stsz
-    let mut stsz_body = Vec::new();
-    push_u32(&mut stsz_body, 0); // uniform=0
-    push_u32(&mut stsz_body, params.samples.len() as u32);
-    for s in &params.samples {
-        push_u32(&mut stsz_body, s.data.len() as u32);
-    }
-    let stsz = fullbox(b"stsz", 0, 0, &stsz_body);
+        // stss (sync samples, 1-based)
+        let syncs: Vec<u32> = params
+            .samples
+            .iter()
+            .enumerate()
+            .filter(|(_, s)| s.is_sync)
+            .map(|(i, _)| i as u32 + 1)
+            .collect();
+        let stss = if syncs.len() == params.samples.len() {
+            Vec::new() // all sync => omit
+        } else {
+            let mut b = Vec::new();
+            push_u32(&mut b, syncs.len() as u32);
+            for s in &syncs {
+                push_u32(&mut b, *s);
+            }
+            fullbox(b"stss", 0, 0, &b)
+        };
 
-    // stsc (single chunk holding all samples)
-    let mut stsc_body = Vec::new();
-    push_u32(&mut stsc_body, 1);
-    push_u32(&mut stsc_body, 1); // first_chunk
-    push_u32(&mut stsc_body, params.samples.len() as u32); // samples_per_chunk
-    push_u32(&mut stsc_body, 1); // sample_description_index
-    let stsc = fullbox(b"stsc", 0, 0, &stsc_body);
+        // stsz
+        let mut stsz_body = Vec::new();
+        push_u32(&mut stsz_body, 0); // uniform=0
+        push_u32(&mut stsz_body, params.samples.len() as u32);
+        for s in &params.samples {
+            push_u32(&mut stsz_body, s.data.len() as u32);
+        }
+        let stsz = fullbox(b"stsz", 0, 0, &stsz_body);
 
-    // stco (one chunk offset)
-    let mut stco_body = Vec::new();
-    push_u32(&mut stco_body, 1);
-    push_u32(&mut stco_body, mdat_data_off as u32);
-    let stco = fullbox(b"stco", 0, 0, &stco_body);
+        // stsc (single chunk holding all samples)
+        let mut stsc_body = Vec::new();
+        push_u32(&mut stsc_body, 1);
+        push_u32(&mut stsc_body, 1); // first_chunk
+        push_u32(&mut stsc_body, params.samples.len() as u32); // samples_per_chunk
+        push_u32(&mut stsc_body, 1); // sample_description_index
+        let stsc = fullbox(b"stsc", 0, 0, &stsc_body);
 
-    let mut stbl: Vec<u8> = Vec::new();
-    stbl.extend_from_slice(&stsd);
-    stbl.extend_from_slice(&stts);
-    if !stss.is_empty() {
-        stbl.extend_from_slice(&stss);
-    }
-    stbl.extend_from_slice(&stsz);
-    stbl.extend_from_slice(&stsc);
-    stbl.extend_from_slice(&stco);
-    let stbl = box_of(b"stbl", &stbl);
+        // stco (one chunk offset -> into mdat)
+        let mut stco_body = Vec::new();
+        push_u32(&mut stco_body, 1);
+        push_u32(&mut stco_body, mdat_off as u32);
+        let stco = fullbox(b"stco", 0, 0, &stco_body);
 
-    // --- minf ---
-    let vmhd = fullbox(b"vmhd", 0, 1, &[0u8; 8]);
-    let dref = fullbox(b"dref", 0, 0, &[0u8, 0, 0, 1 /* url self-contained */]);
-    let dref = {
-        let _ = dref;
-        let url = fullbox(b"url ", 0, 1, &[]);
-        let mut b = Vec::new();
-        push_u32(&mut b, 1);
-        b.extend_from_slice(&url);
-        fullbox(b"dref", 0, 0, &b)
-    };
-    let dinf = box_of(b"dinf", &dref);
-    let minf = {
-        let mut b = Vec::new();
-        b.extend_from_slice(&vmhd);
-        b.extend_from_slice(&dinf);
-        b.extend_from_slice(&stbl);
-        box_of(b"minf", &b)
-    };
+        let mut stbl: Vec<u8> = Vec::new();
+        stbl.extend_from_slice(&stsd);
+        stbl.extend_from_slice(&stts);
+        if !stss.is_empty() {
+            stbl.extend_from_slice(&stss);
+        }
+        stbl.extend_from_slice(&stsz);
+        stbl.extend_from_slice(&stsc);
+        stbl.extend_from_slice(&stco);
+        let stbl = box_of(b"stbl", &stbl);
 
-    // --- mdia ---
-    let mut mdhd = Vec::new();
-    push_u32(&mut mdhd, 0); // creation
-    push_u32(&mut mdhd, 0); // modification
-    push_u32(&mut mdhd, ts); // timescale
-    push_u32(&mut mdhd, total_dur.min(u32::MAX as u64) as u32);
-    push_u16(&mut mdhd, 0x55C4); // language 'und'
-    push_u16(&mut mdhd, 0);
-    let mdhd = fullbox(b"mdhd", 0, 0, &mdhd);
-    let hdlr = {
-        let mut b = Vec::new();
-        push_u32(&mut b, 0); // pre_defined
-        b.extend_from_slice(b"vide");
-        b.extend_from_slice(&[0u8; 12]);
-        b.extend_from_slice(b"VideoHandler\0");
-        fullbox(b"hdlr", 0, 0, &b)
-    };
-    let mdia = {
-        let mut b = Vec::new();
-        b.extend_from_slice(&mdhd);
-        b.extend_from_slice(&hdlr);
-        b.extend_from_slice(&minf);
-        box_of(b"mdia", &b)
-    };
+        // --- minf ---
+        let vmhd = fullbox(b"vmhd", 0, 1, &[0u8; 8]);
+        let dref = {
+            let url = fullbox(b"url ", 0, 1, &[]);
+            let mut b = Vec::new();
+            push_u32(&mut b, 1);
+            b.extend_from_slice(&url);
+            fullbox(b"dref", 0, 0, &b)
+        };
+        let dinf = box_of(b"dinf", &dref);
+        let minf = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&vmhd);
+            b.extend_from_slice(&dinf);
+            b.extend_from_slice(&stbl);
+            box_of(b"minf", &b)
+        };
 
-    // --- trak ---
-    let mut tkhd = Vec::new();
-    push_u32(&mut tkhd, 0); // creation
-    push_u32(&mut tkhd, 0); // modification
-    push_u32(&mut tkhd, 1); // track_id
-    push_u32(&mut tkhd, 0); // reserved
-    push_u32(&mut tkhd, total_dur.min(u32::MAX as u64) as u32);
-    push_u32(&mut tkhd, 0);
-    push_u32(&mut tkhd, 0);
-    push_u16(&mut tkhd, 0); // layer
-    push_u16(&mut tkhd, 0xFFFF); // alt group
-    push_u32(&mut tkhd, 0); // volume (video=0)
-    push_u16(&mut tkhd, 0); // reserved
-    // matrix identity
-    let matrix: [u32; 9] = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
-    for m in matrix {
-        push_u32(&mut tkhd, m);
-    }
-    push_u32(&mut tkhd, (params.width as u32) << 16);
-    push_u32(&mut tkhd, (params.height as u32) << 16);
-    let tkhd = fullbox(b"tkhd", 0, 3, &tkhd); // flags 3 = enabled|in_movie
-    let trak = {
-        let mut b = Vec::new();
-        b.extend_from_slice(&tkhd);
-        b.extend_from_slice(&mdia);
-        box_of(b"trak", &b)
-    };
+        // --- mdia ---
+        let mut mdhd = Vec::new();
+        push_u32(&mut mdhd, 0); // creation
+        push_u32(&mut mdhd, 0); // modification
+        push_u32(&mut mdhd, ts); // timescale
+        push_u32(&mut mdhd, total_dur.min(u32::MAX as u64) as u32);
+        push_u16(&mut mdhd, 0x55C4); // language 'und'
+        push_u16(&mut mdhd, 0);
+        let mdhd = fullbox(b"mdhd", 0, 0, &mdhd);
+        let hdlr = {
+            let mut b = Vec::new();
+            push_u32(&mut b, 0); // pre_defined
+            b.extend_from_slice(b"vide");
+            b.extend_from_slice(&[0u8; 12]);
+            b.extend_from_slice(b"VideoHandler\0");
+            fullbox(b"hdlr", 0, 0, &b)
+        };
+        let mdia = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&mdhd);
+            b.extend_from_slice(&hdlr);
+            b.extend_from_slice(&minf);
+            box_of(b"mdia", &b)
+        };
 
-    // --- moov ---
-    let mut mvhd = Vec::new();
-    push_u32(&mut mvhd, 0);
-    push_u32(&mut mvhd, 0);
-    push_u32(&mut mvhd, ts);
-    push_u32(&mut mvhd, total_dur.min(u32::MAX as u64) as u32);
-    push_u32(&mut mvhd, 0x00010000); // rate 1.0
-    push_u16(&mut mvhd, 0x0100); // volume 1.0
-    push_u16(&mut mvhd, 0);
-    push_u32(&mut mvhd, 0);
-    push_u32(&mut mvhd, 0);
-    let matrix: [u32; 9] = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
-    for m in matrix {
-        push_u32(&mut mvhd, m);
-    }
-    mvhd.extend_from_slice(&[0u8; 24]); // pre_defined
-    push_u32(&mut mvhd, 2); // next_track_ID
-    let mvhd = fullbox(b"mvhd", 0, 0, &mvhd);
-    let moov = {
+        // --- trak ---
+        let mut tkhd = Vec::new();
+        push_u32(&mut tkhd, 0); // creation
+        push_u32(&mut tkhd, 0); // modification
+        push_u32(&mut tkhd, 1); // track_id
+        push_u32(&mut tkhd, 0); // reserved
+        push_u32(&mut tkhd, total_dur.min(u32::MAX as u64) as u32);
+        push_u32(&mut tkhd, 0);
+        push_u32(&mut tkhd, 0);
+        push_u16(&mut tkhd, 0); // layer
+        push_u16(&mut tkhd, 0xFFFF); // alt group
+        push_u32(&mut tkhd, 0); // volume (video=0)
+        push_u16(&mut tkhd, 0); // reserved
+        let matrix: [u32; 9] = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
+        for m in matrix {
+            push_u32(&mut tkhd, m);
+        }
+        push_u32(&mut tkhd, (params.width as u32) << 16);
+        push_u32(&mut tkhd, (params.height as u32) << 16);
+        let tkhd = fullbox(b"tkhd", 0, 3, &tkhd); // flags 3 = enabled|in_movie
+        let trak = {
+            let mut b = Vec::new();
+            b.extend_from_slice(&tkhd);
+            b.extend_from_slice(&mdia);
+            box_of(b"trak", &b)
+        };
+
+        // --- moov ---
+        let mut mvhd = Vec::new();
+        push_u32(&mut mvhd, 0);
+        push_u32(&mut mvhd, 0);
+        push_u32(&mut mvhd, ts);
+        push_u32(&mut mvhd, total_dur.min(u32::MAX as u64) as u32);
+        push_u32(&mut mvhd, 0x00010000); // rate 1.0
+        push_u16(&mut mvhd, 0x0100); // volume 1.0
+        push_u16(&mut mvhd, 0);
+        push_u32(&mut mvhd, 0);
+        push_u32(&mut mvhd, 0);
+        let matrix: [u32; 9] = [0x00010000, 0, 0, 0, 0x00010000, 0, 0, 0, 0x40000000];
+        for m in matrix {
+            push_u32(&mut mvhd, m);
+        }
+        mvhd.extend_from_slice(&[0u8; 24]); // pre_defined
+        push_u32(&mut mvhd, 2); // next_track_ID
+        let mvhd = fullbox(b"mvhd", 0, 0, &mvhd);
         let mut b = Vec::new();
         b.extend_from_slice(&mvhd);
         b.extend_from_slice(&trak);
         box_of(b"moov", &b)
     };
 
+    // Two-pass: measure moov size with a placeholder offset, then rebuild with
+    // the true mdat-data offset (ftyp + moov + 8-byte mdat header).
+    let moov_probe = build_moov(0);
+    let mdat_data_off = ftyp.len() + moov_probe.len() + 8;
+    let moov = build_moov(mdat_data_off);
+
+    // faststart: moov BEFORE mdat.
     let mut file = Vec::new();
     file.extend_from_slice(&ftyp);
-    file.extend_from_slice(&mdat);
     file.extend_from_slice(&moov);
+    file.extend_from_slice(&mdat);
     file
 }
 
@@ -498,5 +505,40 @@ mod tests {
         for (a, b) in params.samples.iter().zip(back.samples.iter()) {
             assert_eq!(a.data, b.data);
         }
+    }
+
+    fn sample_params(n: usize) -> VideoParams {
+        VideoParams {
+            timescale: 30,
+            width: 640,
+            height: 360,
+            avcc: box_of(
+                b"avcC",
+                &[0x01, 0x64, 0x00, 0x1e, 0xff, 0xe1, 0x00, 0x02, 0x67, 0x64],
+            ),
+            samples: (0..n)
+                .map(|i| Sample {
+                    data: vec![0, 0, 0, 3, 0x41, i as u8, 0x00],
+                    duration: 1,
+                    is_sync: i == 0,
+                })
+                .collect(),
+        }
+    }
+
+    #[test]
+    fn mux_is_faststart_moov_before_mdat() {
+        let bytes = mux(&sample_params(20));
+        let txt = String::from_utf8_lossy(&bytes);
+        let moov = txt.find("moov").expect("moov present");
+        let mdat = txt.find("mdat").expect("mdat present");
+        assert!(
+            moov < mdat,
+            "faststart: moov ({moov}) must precede mdat ({mdat})"
+        );
+        // The single stco chunk offset must point at the mdat payload.
+        let back = demux(&bytes).expect("demux of faststart output");
+        assert_eq!(back.samples.len(), 20);
+        assert_eq!(back.samples[0].data, vec![0, 0, 0, 3, 0x41, 0, 0x00]);
     }
 }

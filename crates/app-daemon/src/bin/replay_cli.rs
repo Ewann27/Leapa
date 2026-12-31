@@ -90,6 +90,7 @@ struct Args {
     gop_seconds: f32,
     hotkey: String,
     out: PathBuf,
+    capture_cursor: bool,
 }
 
 impl Default for Args {
@@ -103,6 +104,7 @@ impl Default for Args {
             gop_seconds: 2.0,
             hotkey: "ctrl+alt+s".into(),
             out: PathBuf::from("."),
+            capture_cursor: true,
         }
     }
 }
@@ -126,6 +128,7 @@ fn parse_args() -> Result<Args, String> {
             "--gop" => a.gop_seconds = next(&mut i)?.parse().map_err(|_| "bad --gop")?,
             "--hotkey" => a.hotkey = next(&mut i)?,
             "--out" => a.out = PathBuf::from(next(&mut i)?),
+            "--no-cursor" => a.capture_cursor = false,
             "--mode" => {
                 a.mode = match next(&mut i)?.to_ascii_lowercase().as_str() {
                     "ram" => BufferMode::Ram,
@@ -170,7 +173,8 @@ fn print_usage() {
          \x20 --mode <m>        ram | disk | hybrid (default ram)\n\
          \x20 --gop <sec>       segment / keyframe seconds (default 2.0)\n\
          \x20 --hotkey <combo>  save hotkey (default \"ctrl+alt+s\")\n\
-         \x20 --out <dir>       output directory (default .)\n"
+         \x20 --out <dir>       output directory (default .)\n\
+         \x20 --no-cursor       do not composite the hardware mouse cursor\n"
     );
 }
 
@@ -245,6 +249,15 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         0,
     )?;
     let size = dup.size();
+    dup.set_capture_cursor(args.capture_cursor);
+    println!(
+        "cursor: {}",
+        if args.capture_cursor {
+            "compositing hardware cursor (DXGI pointer shape)"
+        } else {
+            "disabled (--no-cursor)"
+        }
+    );
     let cfg = EncoderConfig {
         codec: VideoCodec::H264,
         fps: args.fps,
@@ -319,6 +332,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut frames_since_stats = 1u32;
     let mut frame_index = 1i64;
     let mut save_requested = false;
+    let mut logged_cursor = false;
+    if let Some(pi) = dup.last_pointer_shape() {
+        println!(
+            "  (hardware cursor composited: {}x{} kind={} at {},{})",
+            pi.width, pi.height, pi.kind, pi.x, pi.y
+        );
+        logged_cursor = true;
+    }
     let mut saved: Vec<PathBuf> = Vec::new();
 
     loop {
@@ -337,6 +358,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                     f.size.width as usize,
                     f.size.height as usize,
                 ));
+                if !logged_cursor && let Some(pi) = dup.last_pointer_shape() {
+                    println!(
+                        "  (hardware cursor composited: {}x{} kind={} at {},{})",
+                        pi.width, pi.height, pi.kind, pi.x, pi.y
+                    );
+                    logged_cursor = true;
+                }
             }
             let nv12 = last_nv12
                 .clone()

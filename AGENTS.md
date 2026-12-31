@@ -67,6 +67,20 @@ sink"). The rolling driver (`replay_cli`) therefore must only close a segment th
 received a frame — e.g. right after a GOP rotation or a save fired before the next frame.
 Verified on real AMD RX 9060 XT / Win10 19045 hardware.
 
+## CRITICAL cursor invariant — cache the DXGI pointer shape
+
+DXGI Desktop Duplication does **not** bake the cursor into the desktop texture, and it
+delivers the pointer shape (`GetFramePointerShape`) only on **mouse-move frames**, which
+have `LastPresentTime == 0` (no new desktop pixels). Therefore:
+- Read/cache the shape on **every** acquired frame (including `LastPresentTime == 0` ones)
+  while `PointerPosition.Visible` is true; a moving-but-unchanged cursor arrives with
+  `PointerShapeBufferSize == 0`, so **reuse the cached shape**.
+- Keep the last cursor-free desktop (`last_desktop`) so a mouse-only frame can re-emit a
+  composited frame — otherwise a cursor moving over a static desktop never appears.
+- Clear the cache only when `Visible` goes false.
+Verified on real AMD RX 9060 XT / Win10 19045 hardware (a COLOR 32x32 shape was observed
+and composited via `SetCursorPos`; see `capture-engine/examples/cursor_probe.rs`).
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

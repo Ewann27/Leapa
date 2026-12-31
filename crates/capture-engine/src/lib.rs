@@ -10,6 +10,8 @@
 //!
 //! Anti-cheat: this is a documented, out-of-process OS API. No injection.
 
+use std::ffi::c_void;
+
 use core_types::Resolution;
 use windows::Win32::Foundation::HMODULE;
 use windows::Win32::Graphics::Direct3D::{D3D_DRIVER_TYPE_UNKNOWN, D3D_FEATURE_LEVEL};
@@ -23,6 +25,8 @@ use windows::Win32::Graphics::Dxgi::Common::{
 };
 use windows::Win32::Graphics::Dxgi::{
     CreateDXGIFactory1, DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+    DXGI_OUTDUPL_POINTER_SHAPE_INFO, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR,
+    DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR, DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME,
     IDXGIAdapter, IDXGIDevice, IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource,
 };
 use windows::core::Interface;
@@ -47,12 +51,26 @@ pub struct AdapterLuidArg {
     pub low: u32,
 }
 
-/// A CPU-side BGRA8 frame (stride == width * 4).
+/// A pre-allocated BGRA8 frame (stride == width * 4).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BgraFrame {
     pub size: Resolution,
     pub data: Vec<u8>,
     pub qpc_us: i64,
+}
+
+/// Descriptor of the hardware pointer shape composited onto the last frame
+/// (returned by [`DxgiDuplication::last_pointer_shape`]) so callers can report
+/// the live cursor without re-reading the shape buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PointerInfo {
+    /// 1 = MONOCHROME, 2 = COLOR, 4 = MASKED_COLOR.
+    pub kind: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Frame-local top-left the shape was drawn at (already origin-adjusted).
+    pub x: i32,
+    pub y: i32,
 }
 
 /// Owns the D3D device, duplication session and staging pool for one monitor.
@@ -64,6 +82,22 @@ pub struct DxgiDuplication {
     pool: Vec<ID3D11Texture2D>,
     slot: usize,
     size: Resolution,
+    /// Desktop-space origin of this output (non-zero for non-primary monitors);
+    /// used to translate the hardware pointer position into frame-local coords.
+    origin: (i32, i32),
+    /// When true (default), the hardware cursor shape is composited onto each
+    /// frame before it is returned. DXGI never bakes the cursor into the desktop
+    /// texture — it must be drawn by the consumer.
+    capture_cursor: bool,
+    last_pointer: Option<PointerInfo>,
+    /// DXGI sends the pointer shape only when the cursor *image* changes, so we
+    /// cache the last shape + meta and keep drawing it while the cursor stays
+    /// visible (e.g. a moving arrow has `PointerShapeBufferSize == 0`).
+    cached_shape: Vec<u8>,
+    cached_meta: Option<PointerShapeMeta>,
+    /// Last cursor-free desktop BGRA, so a mouse-only update frame can re-emit a
+    /// composited frame (a moving cursor over a static desktop still shows up).
+    last_desktop: Option<Vec<u8>>,
 }
 
 impl DxgiDuplication {
@@ -110,16 +144,19 @@ impl DxgiDuplication {
             let output0 = adapter
                 .EnumOutputs(output_index)
                 .map_err(|e| CaptureError::Dxgi(format!("EnumOutputs: {e}")))?;
-            let output: IDXGIOutput1 = output0
-                .cast()
-                .map_err(|e| CaptureError::Dxgi(e.to_string()))?;
-            let odesc = output
+            // Read the descriptor from the base IDXGIOutput (IDXGIOutput1 in
+            // windows 0.101 does not expose GetDesc).
+            let odesc = output0
                 .GetDesc()
-                .map_err(|e| CaptureError::Dxgi(e.to_string()))?;
+                .map_err(|e| CaptureError::Dxgi(format!("GetDesc: {e}")))?;
+            let origin = (odesc.DesktopCoordinates.left, odesc.DesktopCoordinates.top);
             let size = Resolution {
                 width: (odesc.DesktopCoordinates.right - odesc.DesktopCoordinates.left) as u32,
                 height: (odesc.DesktopCoordinates.bottom - odesc.DesktopCoordinates.top) as u32,
             };
+            let output: IDXGIOutput1 = output0
+                .cast()
+                .map_err(|e| CaptureError::Dxgi(e.to_string()))?;
 
             let pool = (0..POOL_SIZE)
                 .map(|_| create_staging(&device, size))
@@ -133,6 +170,12 @@ impl DxgiDuplication {
                 pool,
                 slot: 0,
                 size,
+                origin,
+                capture_cursor: true,
+                last_pointer: None,
+                cached_shape: Vec::new(),
+                cached_meta: None,
+                last_desktop: None,
             };
             this.acquire_duplication()?;
             Ok(this)
@@ -162,6 +205,21 @@ impl DxgiDuplication {
         self.size
     }
 
+    /// Enable/disable hardware-cursor compositing (default: enabled).
+    pub fn set_capture_cursor(&mut self, enabled: bool) {
+        self.capture_cursor = enabled;
+        if !enabled {
+            self.last_pointer = None;
+            self.cached_meta = None;
+        }
+    }
+
+    /// Descriptor of the pointer shape composited onto the most recent frame,
+    /// or `None` if the cursor was hidden/absent or compositing is disabled.
+    pub fn last_pointer_shape(&self) -> Option<PointerInfo> {
+        self.last_pointer
+    }
+
     /// Grab the next frame. `Ok(None)` = no new frame yet (timeout); returns a
     /// fresh BGRA copy. On `ACCESS_LOST` (mode change / RDP) the session is
     /// transparently re-acquired and `Ok(None)` is returned for the caller to
@@ -187,10 +245,72 @@ impl DxgiDuplication {
                 return Err(CaptureError::Dxgi(format!("AcquireNextFrame: {e}")));
             }
 
+            let w = self.size.width as usize;
+            let h = self.size.height as usize;
+
+            // Cache the pointer shape on EVERY acquired frame. DXGI delivers the
+            // cursor image on mouse-only frames (LastPresentTime == 0) that carry
+            // no new desktop pixels, so we must read the shape before deciding
+            // whether there is desktop content to return.
+            if self.capture_cursor {
+                if info.PointerPosition.Visible.as_bool() {
+                    if info.PointerShapeBufferSize > 0 {
+                        let mut shape_buf = vec![0u8; info.PointerShapeBufferSize as usize];
+                        let mut required = 0u32;
+                        let mut sinfo = DXGI_OUTDUPL_POINTER_SHAPE_INFO::default();
+                        let got = dup.GetFramePointerShape(
+                            info.PointerShapeBufferSize,
+                            shape_buf.as_mut_ptr() as *mut c_void,
+                            &mut required,
+                            &mut sinfo,
+                        );
+                        if got.is_ok() && sinfo.Width > 0 && sinfo.Height > 0 {
+                            self.cached_meta = Some(PointerShapeMeta {
+                                kind: sinfo.Type,
+                                width: sinfo.Width,
+                                height: sinfo.Height,
+                                pitch: sinfo.Pitch,
+                            });
+                            self.cached_shape = shape_buf;
+                        }
+                    }
+                } else {
+                    // Cursor hidden: drop the cache so a reappearance refetches it.
+                    self.cached_meta = None;
+                }
+            }
+
+            // Mouse-only update: no new desktop pixels. If we hold a cached
+            // desktop + cursor, re-emit a composited frame so a moving cursor
+            // still shows on a static desktop; otherwise nothing new to encode.
             if info.LastPresentTime == 0 {
-                // Mouse-only update; no new desktop pixels.
+                let mut out: Option<BgraFrame> = None;
+                if self.capture_cursor
+                    && info.PointerPosition.Visible.as_bool()
+                    && let Some(meta) = self.cached_meta
+                    && let Some(base) = self.last_desktop.clone()
+                {
+                    let px = info.PointerPosition.Position.x - self.origin.0;
+                    let py = info.PointerPosition.Position.y - self.origin.1;
+                    let mut data = base;
+                    composite_pointer(&mut data, w, h, px, py, &self.cached_shape, meta);
+                    self.last_pointer = Some(PointerInfo {
+                        kind: meta.kind,
+                        width: meta.width,
+                        height: meta.height,
+                        x: px,
+                        y: py,
+                    });
+                    out = Some(BgraFrame {
+                        size: self.size,
+                        data,
+                        qpc_us: info.LastMouseUpdateTime,
+                    });
+                } else {
+                    self.last_pointer = None;
+                }
                 let _ = dup.ReleaseFrame();
-                return Ok(None);
+                return Ok(out);
             }
 
             let tex: ID3D11Texture2D = resource
@@ -207,8 +327,6 @@ impl DxgiDuplication {
                 .Map(&staging, 0, D3D11_MAP_READ, 0, Some(&mut mapped))
                 .map_err(|e| CaptureError::Dxgi(format!("Map: {e}")))?;
 
-            let w = self.size.width as usize;
-            let h = self.size.height as usize;
             let row = w * 4;
             let pitch = mapped.RowPitch as usize;
             let src = mapped.pData as *const u8;
@@ -219,6 +337,28 @@ impl DxgiDuplication {
                 d.copy_from_slice(std::slice::from_raw_parts(s, row));
             }
             self.context.Unmap(&staging, 0);
+
+            // Remember the cursor-free desktop for synthetic mouse frames.
+            self.last_desktop = Some(data.clone());
+
+            // Composite the cached cursor onto the desktop frame.
+            self.last_pointer = None;
+            if self.capture_cursor
+                && info.PointerPosition.Visible.as_bool()
+                && let Some(meta) = self.cached_meta
+            {
+                let px = info.PointerPosition.Position.x - self.origin.0;
+                let py = info.PointerPosition.Position.y - self.origin.1;
+                composite_pointer(&mut data, w, h, px, py, &self.cached_shape, meta);
+                self.last_pointer = Some(PointerInfo {
+                    kind: meta.kind,
+                    width: meta.width,
+                    height: meta.height,
+                    x: px,
+                    y: py,
+                });
+            }
+
             let _ = dup.ReleaseFrame();
 
             Ok(Some(BgraFrame {
@@ -329,6 +469,138 @@ pub fn scale_bilinear(src: &[u8], sw: usize, sh: usize, dst: Resolution) -> Vec<
     out
 }
 
+const SHAPE_MONOCHROME: u32 = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MONOCHROME.0 as u32;
+const SHAPE_COLOR: u32 = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_COLOR.0 as u32;
+const SHAPE_MASKED_COLOR: u32 = DXGI_OUTDUPL_POINTER_SHAPE_TYPE_MASKED_COLOR.0 as u32;
+
+/// Shape metadata for [`composite_pointer`] (mirrors the DXGI fields we need).
+#[derive(Debug, Clone, Copy)]
+pub struct PointerShapeMeta {
+    /// `DXGI_OUTDUPL_POINTER_SHAPE_TYPE` value (1 = MONOCHROME, 2 = COLOR, 4 = MASKED_COLOR).
+    pub kind: u32,
+    pub width: u32,
+    pub height: u32,
+    /// Row pitch in bytes of the shape's color (or 1bpp) rows.
+    pub pitch: u32,
+}
+
+/// Composite a DXGI hardware pointer shape onto a BGRA8 frame at `px,py`
+/// (frame-local, already origin-adjusted). Out-of-frame pixels are clipped.
+///
+/// `kind` is a `DXGI_OUTDUPL_POINTER_SHAPE_TYPE` value:
+/// * `COLOR` (2) — 32bpp BGRA rows (stride `pitch`) with straight alpha.
+/// * `MASKED_COLOR` (4) — BGRA color rows, then a trailing 1bpp AND mask
+///   (`ceil(w/8)` bytes/row); a set mask bit means transparent.
+/// * `MONOCHROME` (1) — 1bpp; set bits are drawn opaque black.
+///
+/// Pure and unit-tested; the hardware path feeds real shape buffers here.
+pub fn composite_pointer(
+    dst: &mut [u8],
+    dw: usize,
+    dh: usize,
+    px: i32,
+    py: i32,
+    shape: &[u8],
+    meta: PointerShapeMeta,
+) {
+    let (w, h, pitch) = (
+        meta.width as usize,
+        meta.height as usize,
+        meta.pitch as usize,
+    );
+    match meta.kind {
+        SHAPE_COLOR => {
+            for y in 0..h {
+                for x in 0..w {
+                    let si = y * pitch + x * 4;
+                    if si + 4 > shape.len() {
+                        break;
+                    }
+                    blend_pixel(
+                        dst,
+                        dw,
+                        dh,
+                        px + x as i32,
+                        py + y as i32,
+                        [shape[si], shape[si + 1], shape[si + 2], shape[si + 3]],
+                    );
+                }
+            }
+        }
+        SHAPE_MASKED_COLOR => {
+            let mask_pitch = w.div_ceil(8);
+            let mask_off = h * pitch;
+            for y in 0..h {
+                for x in 0..w {
+                    let mi = mask_off + y * mask_pitch + x / 8;
+                    if mi >= shape.len() {
+                        continue;
+                    }
+                    if (shape[mi] >> (7 - (x % 8))) & 1 == 1 {
+                        continue; // AND mask set => transparent
+                    }
+                    let si = y * pitch + x * 4;
+                    if si + 4 > shape.len() {
+                        break;
+                    }
+                    blend_pixel(
+                        dst,
+                        dw,
+                        dh,
+                        px + x as i32,
+                        py + y as i32,
+                        [shape[si], shape[si + 1], shape[si + 2], 255],
+                    );
+                }
+            }
+        }
+        SHAPE_MONOCHROME => {
+            let row_pitch = pitch.max(w.div_ceil(8));
+            for y in 0..h {
+                for x in 0..w {
+                    let bi = y * row_pitch + x / 8;
+                    if bi >= shape.len() {
+                        continue;
+                    }
+                    if (shape[bi] >> (7 - (x % 8))) & 1 == 1 {
+                        blend_pixel(dst, dw, dh, px + x as i32, py + y as i32, [0, 0, 0, 255]);
+                    }
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Straight-alpha blend one BGRA pixel into `dst` at `(x,y)`, clipping to frame.
+fn blend_pixel(dst: &mut [u8], dw: usize, dh: usize, x: i32, y: i32, bgra: [u8; 4]) {
+    let [b, g, r, a] = bgra;
+    if a == 0 || x < 0 || y < 0 {
+        return;
+    }
+    let (x, y) = (x as usize, y as usize);
+    if x >= dw || y >= dh {
+        return;
+    }
+    let di = (y * dw + x) * 4;
+    if di + 4 > dst.len() {
+        return;
+    }
+    if a == 255 {
+        dst[di] = b;
+        dst[di + 1] = g;
+        dst[di + 2] = r;
+        dst[di + 3] = 255;
+    } else {
+        let ai = a as u32;
+        let ia = 255 - ai;
+        dst[di] = ((b as u32 * ai + dst[di] as u32 * ia) / 255) as u8;
+        dst[di + 1] = ((g as u32 * ai + dst[di + 1] as u32 * ia) / 255) as u8;
+        dst[di + 2] = ((r as u32 * ai + dst[di + 2] as u32 * ia) / 255) as u8;
+        dst[di + 3] = 255;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -358,5 +630,110 @@ mod tests {
             },
         );
         assert_eq!(&out[..4], &[10, 20, 30, 255]);
+    }
+
+    fn at(w: usize, x: usize, y: usize) -> usize {
+        (y * w + x) * 4
+    }
+
+    fn meta(kind: u32, w: u32, h: u32, pitch: u32) -> PointerShapeMeta {
+        PointerShapeMeta {
+            kind,
+            width: w,
+            height: h,
+            pitch,
+        }
+    }
+
+    fn blue_frame(w: usize, h: usize) -> Vec<u8> {
+        let mut f = vec![0u8; w * h * 4];
+        for px in f.chunks_mut(4) {
+            px.copy_from_slice(&[255, 0, 0, 255]); // BGRA blue
+        }
+        f
+    }
+
+    #[test]
+    fn color_shape_opaque_overwrites() {
+        let mut frame = blue_frame(4, 4);
+        // 2x2 fully-opaque red BGRA shape, pitch 8.
+        let mut shape = Vec::new();
+        for _ in 0..4 {
+            shape.extend_from_slice(&[0, 0, 255, 255]); // B,G,R,A red
+        }
+        composite_pointer(&mut frame, 4, 4, 1, 1, &shape, meta(SHAPE_COLOR, 2, 2, 8));
+        // (1,1) and (2,2) become red; (0,0) stays blue.
+        assert_eq!(&frame[at(4, 1, 1)..at(4, 1, 1) + 4], &[0, 0, 255, 255]);
+        assert_eq!(&frame[at(4, 2, 2)..at(4, 2, 2) + 4], &[0, 0, 255, 255]);
+        assert_eq!(&frame[0..4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn color_shape_alpha_blends() {
+        let mut frame = blue_frame(2, 2);
+        // 1x1 red at alpha 128 over blue -> ~ (127,0,128).
+        let shape = vec![0, 0, 255, 128];
+        composite_pointer(&mut frame, 2, 2, 0, 0, &shape, meta(SHAPE_COLOR, 1, 1, 4));
+        let px = &frame[0..4];
+        assert!(px[2] > 100 && px[2] < 150, "red channel blended: {}", px[2]);
+        assert!(
+            px[0] > 100 && px[0] < 150,
+            "blue channel blended: {}",
+            px[0]
+        );
+    }
+
+    #[test]
+    fn masked_color_respects_and_mask() {
+        // 2x2: color all red, AND mask = 0b10 per row => left pixel transparent, right drawn.
+        let mut frame = blue_frame(2, 2);
+        let mut shape = Vec::new();
+        for _ in 0..4 {
+            shape.extend_from_slice(&[0, 0, 255, 255]);
+        }
+        // mask rows (w=2 -> 1 byte/row), bit7=left, bit6=right. 0b1000_0000 => left transparent.
+        shape.push(0b1000_0000);
+        shape.push(0b1000_0000);
+        composite_pointer(
+            &mut frame,
+            2,
+            2,
+            0,
+            0,
+            &shape,
+            meta(SHAPE_MASKED_COLOR, 2, 2, 8),
+        );
+        assert_eq!(&frame[0..4], &[255, 0, 0, 255]); // (0,0) masked out -> blue
+        assert_eq!(&frame[at(2, 1, 0)..at(2, 1, 0) + 4], &[0, 0, 255, 255]); // (1,0) red
+    }
+
+    #[test]
+    fn monochrome_set_bits_are_black() {
+        let mut frame = blue_frame(2, 2);
+        // 2x2, row bits 0b10 => left set (black), right clear (blue).
+        let shape = vec![0b1000_0000, 0b1000_0000];
+        composite_pointer(
+            &mut frame,
+            2,
+            2,
+            0,
+            0,
+            &shape,
+            meta(SHAPE_MONOCHROME, 2, 2, 1),
+        );
+        assert_eq!(&frame[0..4], &[0, 0, 0, 255]); // black
+        assert_eq!(&frame[at(2, 1, 0)..at(2, 1, 0) + 4], &[255, 0, 0, 255]);
+    }
+
+    #[test]
+    fn offscreen_cursor_is_clipped() {
+        let mut frame = blue_frame(4, 4);
+        let mut shape = Vec::new();
+        for _ in 0..4 {
+            shape.extend_from_slice(&[0, 0, 255, 255]);
+        }
+        // Mostly off the top-left of the frame; must not panic and must draw only in-bounds.
+        composite_pointer(&mut frame, 4, 4, -1, -1, &shape, meta(SHAPE_COLOR, 2, 2, 8));
+        assert_eq!(&frame[at(4, 0, 0)..at(4, 0, 0) + 4], &[0, 0, 255, 255]);
     }
 }
