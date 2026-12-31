@@ -38,6 +38,9 @@ core-types = { path = "crates/core-types" }
 serde     = { version = "1.0", features = ["derive"] }
 thiserror = "2"
 
+# --- native OS (os-win slice 1) ---
+windows = "0.101.0"
+
 # --- verified pins for slices (uncomment as they are wired in) ---
 # anyhow   = "1"
 # tracing  = "0.1"
