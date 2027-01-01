@@ -175,6 +175,11 @@ pub enum IpcCommand {
     CancelExport {
         clip_id: String,
     },
+    /// Add/remove the per-user HKCU Run entry (starts the daemon minimized in
+    /// the tray at sign-in, no admin required).
+    SetStartWithWindows {
+        enabled: bool,
+    },
     SetHotkey {
         action: HotkeyAction,
         combo: String,

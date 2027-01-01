@@ -7,11 +7,13 @@
 //! Zero WebView2: the daemon never creates a WebView2 process;
 //! [`engine::webview2_children_of_self`] must report 0 while it runs.
 
+pub mod autostart;
 pub mod chime;
 pub mod config;
 pub mod devices;
 pub mod engine;
 pub mod ipc;
+pub mod pairing;
 pub mod quota;
 pub mod tray;
 

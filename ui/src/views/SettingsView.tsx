@@ -845,11 +845,40 @@ export function SettingsView({ link, stats, settings, hotkeyStatus, lastEvent }:
                       Adjust toast position
                     </button>
                   </Row>
-                  <p className="flex items-start gap-2 pb-1 pt-2 text-[12px] leading-relaxed text-muted">
-                    <Info size={13} strokeWidth={1.8} className="mt-0.5 shrink-0" />
-                    Works in Borderless Windowed. In Exclusive Fullscreen Windows hides overlays, so Leapa relies on
-                    the confirmation chime instead.
-                  </p>
+                  <div className="flex flex-col gap-2 pb-1 pt-2 text-[12px] leading-relaxed text-muted">
+                    <p className="flex items-start gap-2">
+                      <Info size={13} strokeWidth={1.8} className="mt-0.5 shrink-0" />
+                      <span>
+                        Works in Borderless Windowed and in almost every "Fullscreen" game: Windows Fullscreen
+                        Optimizations (FSO) presents those games as flip-model borderless windows, so Leapa's safe
+                        layered overlay appears on top with zero injection or hooks.
+                      </span>
+                    </p>
+                    <p className="flex items-start gap-2">
+                      <CircleAlert size={13} strokeWidth={1.8} className="mt-0.5 shrink-0" />
+                      <span>
+                        Only legacy Exclusive Fullscreen (or a game with FSO manually disabled) hides the visual
+                        toast. Recording, hotkeys, the Tray and the confirmation chime keep working there.
+                      </span>
+                    </p>
+                  </div>
+                </Card>
+
+                <Card
+                  title="Startup"
+                  description="Runs the headless tray helper at sign-in so Leapa is always ready."
+                >
+                  <Row
+                    label="Start minimized with Windows"
+                    pill="live"
+                    description="Writes or removes the per-user HKCU Run entry named Leapa that starts leapa-daemon minimized in the tray. No administrator rights needed."
+                  >
+                    <Toggle
+                      label="Start minimized with Windows"
+                      checked={settings.start_with_windows}
+                      onChange={(v) => void send({ SetStartWithWindows: { enabled: v } })}
+                    />
+                  </Row>
                 </Card>
 
                 <Card title="Anti-cheat transparency">

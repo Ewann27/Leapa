@@ -1,0 +1,9 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64" fill="none" role="img" aria-label="Leapa">
+  <title>Leapa</title>
+  <rect width="64" height="64" rx="14" fill="#8B5CF6"/>
+  <g transform="translate(32 32) scale(0.78) translate(-32 -32)">
+    <path d="M50 42C50 8 14 8 14 40" stroke="#F4F4F5" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <path d="M5 33L14 42L23 33" stroke="#F4F4F5" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+    <circle cx="50" cy="53" r="5.5" fill="#F4F4F5"/>
+  </g>
+</svg>

@@ -39,6 +39,7 @@ export type IpcCommand =
       };
     }
   | { CancelExport: { clip_id: string } }
+  | { SetStartWithWindows: { enabled: boolean } }
   | { PinClip: { clip_id: string; pinned: boolean } }
   | { DeleteClip: { clip_id: string } }
   | { OpenClipFolder: { clip_id: string | null } }
@@ -192,6 +193,7 @@ export type DaemonSettings = {
   capture_cursor: boolean;
   output_device_id: string;
   include_other_apps: boolean;
+  start_with_windows: boolean;
   monitors?: MonitorInfoDto[];
 };
 

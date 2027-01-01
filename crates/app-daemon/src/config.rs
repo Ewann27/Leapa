@@ -108,6 +108,8 @@ pub struct Config {
     pub pinned_clips: Vec<String>,
     /// Clip ids that were saved while a bookmark was pending.
     pub bookmarked_clips: Vec<String>,
+    /// HKCU Run entry present (starts the daemon minimized in the tray).
+    pub start_with_windows: bool,
     /// Optional soft confirmation chime on clip save (Exclusive Fullscreen users).
     pub chime_on_save: bool,
     /// Composite the mouse cursor into captured frames.
@@ -145,6 +147,7 @@ impl Default for Config {
             theme_id: DEFAULT_THEME_ID.to_string(),
             pinned_clips: Vec::new(),
             bookmarked_clips: Vec::new(),
+            start_with_windows: false,
             chime_on_save: false,
             capture_cursor: true,
             output_device_id: String::new(),

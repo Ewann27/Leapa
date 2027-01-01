@@ -55,7 +55,7 @@ checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
 
 [[package]]
 name = "app-daemon"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "audio-engine",
  "capture-engine",
@@ -102,7 +102,7 @@ checksum = "1505bd5d3d116872e7271a6d4e16d81d0c8570876c8de68093a09ac269d8aac0"
 
 [[package]]
 name = "audio-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-types",
  "serde",
@@ -298,7 +298,7 @@ dependencies = [
 
 [[package]]
 name = "capture-engine"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-types",
  "thiserror 2.0.30",
@@ -403,7 +403,7 @@ dependencies = [
 
 [[package]]
 name = "clip-processor"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-types",
  "ffmpeg-sidecar",
@@ -490,7 +490,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -818,7 +818,7 @@ checksum = "4ef6b89e5b37196644d8796de5268852ff179b44e96276cf4290264843743bb7"
 
 [[package]]
 name = "encoder-mft"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-types",
  "thiserror 2.0.30",
@@ -1874,7 +1874,7 @@ dependencies = [
 
 [[package]]
 name = "leapa-shell"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "app-daemon",
  "core-types",
@@ -2355,7 +2355,7 @@ checksum = "04744f49eae99ab78e0d5c0b603ab218f515ea8cfe5a456d7629ad883a3b6e7d"
 
 [[package]]
 name = "os-win"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-types",
  "serde",
@@ -2365,7 +2365,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-win32"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-types",
  "serde",
@@ -2737,7 +2737,7 @@ checksum = "d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6"
 
 [[package]]
 name = "replay-buffer"
-version = "0.1.0"
+version = "1.0.0"
 dependencies = [
  "core-types",
  "thiserror 2.0.30",

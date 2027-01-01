@@ -55,6 +55,7 @@ use crate::devices;
 use crate::ipc;
 use crate::quota;
 use crate::tray::{TrayCommand, TrayIcon, open_folder, open_folder_select};
+use crate::{autostart, pairing};
 use clip_processor::{
     ClipError, ExportRequest, target_bitrate_kbps, target_label_of, target_mb_of, target_tag,
 };
@@ -1241,10 +1242,8 @@ impl Runtime {
     fn handle_tray(&mut self, cmd: TrayCommand) {
         match cmd {
             TrayCommand::OpenApp => {
-                println!(
-                    "tray: Open App (the Phase 4 Tauri UI attaches to {} when opened)",
-                    ipc::PIPE_NAME
-                );
+                let status = pairing::focus_or_launch_app();
+                println!("tray: Open App -> {status}");
                 let _ = self.refresh_snapshot();
             }
             TrayCommand::SaveClip => self.save_clip_action(),
@@ -1882,6 +1881,34 @@ impl Runtime {
                     let _ = tx.send(msg);
                 });
             }
+            IpcCommand::SetStartWithWindows { enabled } => {
+                let res = if enabled {
+                    std::env::current_exe()
+                        .map_err(|e| e.to_string())
+                        .and_then(|exe| autostart::set_autostart(&exe))
+                } else {
+                    autostart::clear_autostart()
+                };
+                match res {
+                    Ok(()) => {
+                        self.cfg.start_with_windows = enabled;
+                        self.persist_cfg();
+                        self.notify_changed();
+                        println!(
+                            "autostart: {}",
+                            if enabled {
+                                "enabled (HKCU Run)"
+                            } else {
+                                "disabled"
+                            }
+                        );
+                    }
+                    Err(e) => self.emit(IpcEvent::Error {
+                        code: "autostart_failed".into(),
+                        message: format!("Windows Run entry failed: {e}"),
+                    }),
+                }
+            }
             IpcCommand::SetTheme { theme_id } => {
                 let id = theme_id.trim().to_ascii_lowercase();
                 if !is_theme_id(&id) {
@@ -1911,8 +1938,18 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
     let clips_dir = Config::resolve_dir(config_path, &cfg.clips_dir);
     let temp_dir = Config::resolve_dir(config_path, &cfg.temp_dir);
     let segtmp = temp_dir.join("segments");
+    let export_dir = temp_dir.join("export");
+    // Crash recovery: prune orphan temp buffer segments and export work files
+    // left behind by a previous run that did not shut down cleanly.
+    for orphan in [&segtmp, &export_dir] {
+        if orphan.exists() {
+            println!("recovery: pruning orphan temp folder {}", orphan.display());
+            let _ = std::fs::remove_dir_all(orphan);
+        }
+    }
     std::fs::create_dir_all(&clips_dir)?;
     std::fs::create_dir_all(&segtmp)?;
+    std::fs::create_dir_all(&export_dir)?;
 
     println!("=== leapa-daemon ===");
     println!("config: {}", config_path.display());
@@ -2099,6 +2136,15 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         tray.hicon_raw()
     );
 
+    if cfg.start_with_windows {
+        let res = std::env::current_exe()
+            .map_err(|e| e.to_string())
+            .and_then(|exe| autostart::set_autostart(&exe));
+        match res {
+            Ok(()) => println!("autostart: HKCU Run entry present for this binary"),
+            Err(e) => eprintln!("autostart: could not ensure Run entry: {e}"),
+        }
+    }
     let hotkey_status = register_hotkeys(&cfg.hotkeys);
     let snapshot = Arc::new(Mutex::new(DaemonSnapshot {
         stats: DaemonStats {
@@ -2273,6 +2319,11 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
     }
 
     // --- shutdown ------------------------------------------------------------
+    if let Ok(map) = rt.exports.lock() {
+        for flag in map.values() {
+            flag.store(true, Ordering::SeqCst);
+        }
+    }
     unregister_hotkeys();
     if let Err(e) = rt.flush_current_segment() {
         eprintln!("final segment flush error: {e}");

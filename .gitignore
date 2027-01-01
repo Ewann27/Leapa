@@ -9,6 +9,7 @@ node_modules/
 ui/dist/
 ui/.vite/
 src-tauri/gen/
+src-tauri/binaries/
 *.local
 
 # App data / logs

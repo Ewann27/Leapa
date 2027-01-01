@@ -650,6 +650,81 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   with libx264 switches to true 2-pass. The `SmartTrim` target preset currently uses the
   19.0 MB bitrate path (no automatic silence/quiet-section detection yet — v2).
 
+## CRITICAL pairing / autostart / installer invariants (Slice 5b, v1.0.0)
+
+- **Single-app lifecycle**: `Leapa.exe` (`src-tauri` shell) calls `ensure_daemon_running()`
+  in Tauri `setup()` *before* the bridge starts: if `\\.\pipe\leapa-daemon` cannot be
+  opened it spawns `leapa-daemon.exe --config <cfg>` with `CREATE_NO_WINDOW`
+  (0x0800_0000) and `Stdio::null()` (inherited stdout pipes hang a parent that captures
+  output — bit the probe). Daemon candidates: `LEAPA_DAEMON_EXE` env → sibling
+  `leapa-daemon.exe` (installer layout) → `<exe>/../../../target/{debug,release}/
+  leapa-daemon.exe` (cargo dev layout: shell lives in `src-tauri/target/<profile>`).
+  Config: `LEAPA_DAEMON_CONFIG` override, else
+  `%LOCALAPPDATA%\app.leapa.desktop\leapa-config.json`.
+- Closing the shell (X) still destroys the window and exits the shell process with 0
+  `msedgewebview2.exe` children while the daemon keeps running in the tray (verified).
+- **Tray "Open App"** (`app_daemon::pairing::focus_or_launch_app`): `EnumWindows` for a
+  window with class `Tauri Window` and title `Leapa` → `ShowWindow(SW_RESTORE)` +
+  `SetForegroundWindow` ("focused existing window"); otherwise spawn the first existing
+  candidate from `app_exe_candidates(daemon_exe)`: `LEAPA_APP_EXE` env → sibling
+  `Leapa.exe` → sibling `leapa-shell.exe` → `../../src-tauri/target/{release,debug}/
+  leapa-shell.exe` (dev; daemon is in `<repo>/target/debug`), with `Stdio::null()` +
+  `CREATE_NO_WINDOW`. Probe: `cargo run -p app-daemon --example open_app`.
+- **Start minimized with Windows** (`app_daemon::autostart`, feature
+  `Win32_System_Registry`): `IpcCommand::SetStartWithWindows { enabled }` writes /
+  removes `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` value `Leapa` =
+  `"<current daemon exe>"` (per-user, no admin) and persists `Config.start_with_windows`.
+  On startup, if the flag is set, the Run entry is re-ensured for the current exe
+  (survives reinstalls/moves). Registry APIs return `WIN32_ERROR` (compare `.0` to
+  `ERROR_SUCCESS`; `RegDeleteValueW` 2 = not found is OK). UI: Settings → Hotkeys &
+  Overlay → "Startup" card. Toggling on this dev box leaves a real HKCU value — the probe
+  always turns it back off.
+- **Crash recovery**: `engine::run` prunes orphan `<temp_dir>\segments` and
+  `<temp_dir>\export` (previous crashed run) before recreating them empty
+  (`recovery: pruning orphan temp folder …`). Shutdown / `--run-seconds` / Ctrl+C handler
+  path: sets every active export cancel flag (exports map) → ffmpeg children exit,
+  finalizes the active segment (empty-sink guard), joins audio tracks, removes
+  `temp\segments`, prints `=== leapa-daemon stopped ===`.
+- **Settings → Hotkeys & Overlay** also carries the FSO note: Windows Fullscreen
+  Optimizations present most "Fullscreen" games as flip-model borderless → safe layered
+  overlay with zero injection; only legacy Exclusive Fullscreen (or FSO disabled) hides
+  the toast while recording/hotkeys/tray/chime keep working.
+- `docs/ANTI_CHEAT_POLICY.md`: allowed-API table extended (ShellExecuteW, Shell_NotifyIconW,
+  HKCU Run, CF_HDROP) and a **future v2.0 allowlisted hook-plugin interface** section
+  documented as design-only (disabled by default; nothing compiled in v1.0).
+- `docs/RELEASE_AND_SIGNING.md`: full v1.0 checklist — build commands, installer table,
+  FFmpeg LGPL compliance (BtbN LGPL primary URL, bundled-next-to-exe preference, license
+  files + source offer, no libx264 note, record version/commit/SHA-256), OV Authenticode
+  signing steps for a worldwide publisher (CA choice outside US/CA/EU/UK, hardware
+  token/cloud HSM, `signtool /fd sha256 /tr … /td sha256`, Tauri cert config), Microsoft
+  WDSI/SmartScreen false-positive checklist, Win10 22H2 / Win11 QA matrix.
+- **Installer build (v1.0.0)**: versions are 1.0.0 in root `Cargo.toml`
+  (`[workspace.package]`), `src-tauri/Cargo.toml`, `tauri.conf.json`, `ui/package.json`.
+  Tauri CLI is a devDependency (`npm i -D @tauri-apps/cli` → `ui/node_modules/.bin/tauri`),
+  not cargo-tauri. `tauri.conf.json` `bundle.externalBin = ["binaries/leapa-daemon"]`
+  and the file `src-tauri/binaries/leapa-daemon-x86_64-pc-windows-msvc.exe` (release
+  daemon copy; directory is git-ignored) MUST exist before ANY shell build/check —
+  tauri-build fails otherwise. `beforeBuildCommand` runs with cwd = repo root
+  (`D:\overlay`), so it is `npm --prefix ui run build` (the old `../ui` resolved to
+  `D:\ui` and failed). Build command:
+  `cd src-tauri; $env:CARGO_HOME='D:\cargo'; $env:LOCALAPPDATA='D:\leapa-test\localappdata';
+  ui\node_modules\.bin\tauri.cmd build` — redirecting LOCALAPPDATA keeps the WiX/NSIS
+  tool downloads (github.com releases) off the nearly-full C: drive; release compile of
+  the shell workspace takes ~3–4 min, release daemon ~2 min (root profile: fat LTO).
+  Artifacts: `src-tauri\target\release\bundle\msi\Leapa_1.0.0_x64_en-US.msi` (5.84 MiB)
+  and `src-tauri\target\release\bundle\nsis\Leapa_1.0.0_x64-setup.exe` (3.86 MiB);
+  both are unsigned until an OV certificate is configured.
+- Live verification (`D:\leapa-test\ui5b-probe.ps1`): orphan `segments/seg_orphan_99.mp4`
+  + `export/work_orphan.mp4` pruned at startup (2 log lines, dirs recreated empty);
+  `SetStartWithWindows true` → `HKCU\…\Run\Leapa` = quoted daemon path + config true,
+  `false` → value removed + config false; graceful `--run-seconds 9` with replay on
+  exits clean (`leapa-daemon stopped`, `temp\segments` removed, stderr empty);
+  launching `leapa-shell.exe` with no daemon auto-starts `leapa-daemon.exe --config …`
+  and the UI reaches "Daemon connected" (68 emerald px in the sidebar dot);
+  closing the shell → shell exited, WebView2 children 1 → 0, daemon still running;
+  `open_app` example → `launched …leapa-shell.exe` then `focused existing window`;
+  closing that shell leaves the daemon running.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:
