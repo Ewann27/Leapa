@@ -21,7 +21,8 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_FACTORY_TYPE_SHARED, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL,
     DWRITE_FONT_WEIGHT, DWRITE_FONT_WEIGHT_MEDIUM, DWRITE_FONT_WEIGHT_NORMAL,
     DWRITE_FONT_WEIGHT_SEMI_BOLD, DWRITE_TEXT_METRICS, DWRITE_WORD_WRAPPING_NO_WRAP,
-    DWriteCreateFactory, IDWriteFactory, IDWriteTextFormat, IDWriteTextLayout,
+    DWriteCreateFactory, IDWriteFactory, IDWriteFontCollection, IDWriteTextFormat,
+    IDWriteTextLayout,
 };
 use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_B8G8R8A8_UNORM;
 use windows::Win32::Graphics::Gdi::HDC;
@@ -105,6 +106,7 @@ pub(crate) struct OverlayRenderer {
     stroke: ID2D1StrokeStyle,
     dwrite: IDWriteFactory,
     family: String,
+    family_display: String,
 }
 
 impl OverlayRenderer {
@@ -146,7 +148,8 @@ impl OverlayRenderer {
                 .map_err(|e| d2d_err("CreateStrokeStyle", e))?;
             let dwrite: IDWriteFactory = DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED)
                 .map_err(|e| d2d_err("DWriteCreateFactory", e))?;
-            let family = pick_family(&dwrite);
+            let family = pick_family(&dwrite, &[theme::FONT_UI, theme::FONT_FALLBACK]);
+            let family_display = pick_family(&dwrite, &[theme::FONT_DISPLAY, theme::FONT_FALLBACK]);
             Ok(Self {
                 rt,
                 brush,
@@ -155,13 +158,21 @@ impl OverlayRenderer {
                 stroke,
                 dwrite,
                 family,
+                family_display,
             })
         }
     }
 
-    /// Font family actually in use (`Inter` when installed, else `Segoe UI`).
+    /// Interface font family actually installed and in use (`Inter` when
+    /// installed, else the `Segoe UI` fallback).
     pub(crate) fn family(&self) -> &str {
         &self.family
+    }
+
+    /// Display font family actually installed and in use (`Sora` when
+    /// installed, else the `Segoe UI` fallback).
+    pub(crate) fn display_family(&self) -> &str {
+        &self.family_display
     }
 
     // --- frame lifecycle ---------------------------------------------------
@@ -251,6 +262,25 @@ impl OverlayRenderer {
         Ok(())
     }
 
+    pub(crate) fn fill_circle(
+        &self,
+        cx: f32,
+        cy: f32,
+        r: f32,
+        color: D2D1_COLOR_F,
+    ) -> Result<(), OverlayError> {
+        self.set_brush(color);
+        let e = D2D1_ELLIPSE {
+            point: Vector2 { x: cx, y: cy },
+            radiusX: r,
+            radiusY: r,
+        };
+        unsafe {
+            self.rt.FillEllipse(&e, &self.brush);
+        }
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn stroke_rr(
         &self,
@@ -286,7 +316,17 @@ impl OverlayRenderer {
         size: f32,
         weight: DWRITE_FONT_WEIGHT,
     ) -> Result<IDWriteTextLayout, OverlayError> {
-        let fmt = self.text_format(size, weight)?;
+        self.make_layout_fam(text, size, weight, false)
+    }
+
+    fn make_layout_fam(
+        &self,
+        text: &str,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        display: bool,
+    ) -> Result<IDWriteTextLayout, OverlayError> {
+        let fmt = self.text_format(display, size, weight)?;
         let units: Vec<u16> = text.encode_utf16().collect();
         let layout = unsafe {
             self.dwrite
@@ -303,10 +343,16 @@ impl OverlayRenderer {
 
     fn text_format(
         &self,
+        display: bool,
         size: f32,
         weight: DWRITE_FONT_WEIGHT,
     ) -> Result<IDWriteTextFormat, OverlayError> {
-        make_text_format(&self.dwrite, &self.family, size, weight).or_else(|_| {
+        let family = if display {
+            &self.family_display
+        } else {
+            &self.family
+        };
+        make_text_format(&self.dwrite, family, size, weight).or_else(|_| {
             make_text_format(&self.dwrite, theme::FONT_FALLBACK, size, weight)
                 .map_err(|e| d2d_err("CreateTextFormat", e))
         })
@@ -318,7 +364,17 @@ impl OverlayRenderer {
         size: f32,
         weight: DWRITE_FONT_WEIGHT,
     ) -> Result<(f32, f32), OverlayError> {
-        let layout = self.make_layout(text, size, weight)?;
+        self.measure_text_fam(text, size, weight, false)
+    }
+
+    pub(crate) fn measure_text_fam(
+        &self,
+        text: &str,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        display: bool,
+    ) -> Result<(f32, f32), OverlayError> {
+        let layout = self.make_layout_fam(text, size, weight, display)?;
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
             layout
@@ -339,7 +395,23 @@ impl OverlayRenderer {
         weight: DWRITE_FONT_WEIGHT,
         color: D2D1_COLOR_F,
     ) -> Result<(f32, f32), OverlayError> {
-        let layout = self.make_layout(text, size, weight)?;
+        self.draw_text_fam(text, x, y, size, weight, color, false)
+    }
+
+    /// Like [`draw_text`](Self::draw_text) but picks the display (Sora) or UI
+    /// (Inter) family.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn draw_text_fam(
+        &self,
+        text: &str,
+        x: f32,
+        y: f32,
+        size: f32,
+        weight: DWRITE_FONT_WEIGHT,
+        color: D2D1_COLOR_F,
+        display: bool,
+    ) -> Result<(f32, f32), OverlayError> {
+        let layout = self.make_layout_fam(text, size, weight, display)?;
         let mut m = DWRITE_TEXT_METRICS::default();
         unsafe {
             layout
@@ -511,13 +583,49 @@ fn make_text_format(
     }
 }
 
-fn pick_family(dwrite: &IDWriteFactory) -> String {
-    for fam in [theme::FONT_UI, theme::FONT_FALLBACK] {
-        if make_text_format(dwrite, fam, 15.0, DWRITE_FONT_WEIGHT_MEDIUM).is_ok() {
-            return fam.to_string();
+/// True when the DirectWrite system font collection actually contains `family`
+/// (CreateTextFormat alone succeeds for missing families and silently falls
+/// back, so it cannot be used to detect installed fonts).
+fn font_exists(dwrite: &IDWriteFactory, family: &str) -> bool {
+    unsafe {
+        let mut collection: Option<IDWriteFontCollection> = None;
+        if dwrite
+            .GetSystemFontCollection(&mut collection, false)
+            .is_err()
+        {
+            return false;
+        }
+        let Some(collection) = collection else {
+            return false;
+        };
+        let fam = wide(family);
+        let mut index = 0u32;
+        let mut exists = windows::core::BOOL(0);
+        if collection
+            .FindFamilyName(PCWSTR(fam.as_ptr()), &mut index, &mut exists)
+            .is_err()
+        {
+            return false;
+        }
+        exists.as_bool()
+    }
+}
+
+/// First installed family from `candidates`; the last entry is the fallback
+/// (Segoe UI ships with Windows).
+fn pick_family(dwrite: &IDWriteFactory, candidates: &[&str]) -> String {
+    for fam in candidates {
+        if font_exists(dwrite, fam)
+            && make_text_format(dwrite, fam, 15.0, DWRITE_FONT_WEIGHT_MEDIUM).is_ok()
+        {
+            return (*fam).to_string();
         }
     }
-    theme::FONT_FALLBACK.to_string()
+    candidates
+        .last()
+        .copied()
+        .unwrap_or(theme::FONT_FALLBACK)
+        .to_string()
 }
 
 fn build_arc(factory: &ID2D1Factory) -> Result<ID2D1PathGeometry, OverlayError> {

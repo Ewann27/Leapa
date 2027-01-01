@@ -165,6 +165,8 @@ dependencies = [
 name = "overlay-win32"
 version = "0.1.0"
 dependencies = [
+ "core-types",
+ "os-win",
  "serde",
  "serde_json",
  "thiserror",

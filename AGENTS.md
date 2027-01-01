@@ -253,6 +253,43 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   (demo + click-through diagnostics), `--pick` (drag or Esc), `--hold <ms>` (keep the hero
   toast up for a screen-capture check).
 
+## CRITICAL quick-settings panel invariants (Slice 3b, verified on AMD RX 9060 XT / Win10 19045)
+
+- `QuickPanel` (`overlay-win32::panel` + pure `panel_model`): Direct2D layered panel
+  (336×412 logical px, DPI-scaled) at the top-right of the chosen monitor; surface
+  #111114 radius 16, hairline #27272A border, display face "Leapa" (Sora when installed),
+  Inter body, footer "Works in Borderless Windowed.".
+- Real font detection uses `IDWriteFactory::GetSystemFontCollection` +
+  `IDWriteFontCollection::FindFamilyName`: `CreateTextFormat` alone succeeds for missing
+  families. Neither Inter nor Sora is installed on the dev box, so both resolve to the
+  `Segoe UI` fallback (probe prints `ui=Segoe UI display=Segoe UI`).
+- Controls emit typed `PanelCommand`s: `SetReplayEnabled`, `SetDesktopCapture`,
+  `SetGameCapture`, `SetMicMuted(true = muted)`, `SetReplayDuration(ReplayDuration)` (10s /
+  30s / 60s / 2m / 5m / 10m), `SetBufferMode(core_types::BufferMode)` (RAM / Disk /
+  Hybrid), `CloseRequested`. Pure `apply_control` flips the panel's local state
+  optimistically and returns `None` for no-op clicks (re-selecting the current value).
+  Hit-testing is pure: `PanelLayout::control_at` from `panel_layout(scale)`.
+- CRITICAL render order: `surface.resize(w, h)` MUST run before `renderer.begin_frame(dc)`.
+  Binding D2D to a memory DC that has no DIB yet pushes an all-transparent layered
+  surface — invisible AND click-through for `WindowFromPoint` (layered windows hit-test by
+  pixel alpha) even though `WS_EX_TRANSPARENT` is cleared. Observed and fixed.
+- Interaction: `open()` / `toggle()` strip `WS_EX_TRANSPARENT`
+  (`PANEL_ACTIVE_EX_STYLES` = topmost | layered | noactivate | toolwindow |
+  noredirectionbitmap), render once, then `place_topmost`. `poll()` is non-blocking and
+  reads `GetCursorPos` + `GetAsyncKeyState` (LMB, Esc): it does NOT pump messages (the
+  caller keeps `WM_HOTKEY`) and repaints ONLY on hover / press / click / state change.
+  Hidden `poll()` returns immediately. Measured on hardware: 0 ms CPU over 2 s while
+  hidden, while open and idle, and after dismissal. Esc / close × / outside click /
+  hotkey toggle all dismiss cleanly, emit `CloseRequested` (external hotkey close
+  excepted), and immediately restore `OVERLAY_EX_STYLES` + hide. Button/Esc edge state
+  is snapshotted in `open()` so a held key cannot click or dismiss on open.
+- Probe: `cargo run -p overlay-win32 --example panel_probe [--open-now] [--hotkey combo]`
+  (registers `ctrl+alt+q` via `os-win`, blocks in `GetMessageW` while hidden). Verified:
+  every control click emitted the right command and updated state; real pixels showed
+  selected segments #8B5CF6 vs track #18181D, ON switch track #8B5CF6 vs OFF track
+  #27272A with knob #A1A1AA; Esc, ×, outside click and hotkey toggle each restored
+  click-through (`click_through_at_center=true`).
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

@@ -18,10 +18,16 @@ pub const VIOLET_HOVER: (u8, u8, u8) = (0x7C, 0x3A, 0xED); // #7C3AED
 pub const SUCCESS: (u8, u8, u8) = (0x10, 0xB9, 0x81); // #10B981
 pub const WARNING: (u8, u8, u8) = (0xF5, 0x9E, 0x0B); // #F59E0B
 pub const DANGER: (u8, u8, u8) = (0xEF, 0x44, 0x44); // #EF4444
+/// Hairline borders / inactive switch track (#27272A, from System.dc.html).
+pub const BORDER: (u8, u8, u8) = (0x27, 0x27, 0x2A);
+/// Pressed row tint (slightly lifted panel colour).
+pub const PRESSED: (u8, u8, u8) = (0x1E, 0x1E, 0x24);
 
-/// Interface font (DirectWrite family name). Falls back to [`FONT_FALLBACK`]
-/// when Inter is not installed on the machine.
+/// Interface font (DirectWrite family name) used for body / controls.
+/// Falls back to [`FONT_FALLBACK`] when Inter is not installed on the machine.
 pub const FONT_UI: &str = "Inter";
+/// Display font for the "Leapa" name / headlines (brand: Sora 600).
+pub const FONT_DISPLAY: &str = "Sora";
 pub const FONT_FALLBACK: &str = "Segoe UI";
 
 /// Straight-alpha `D2D1_COLOR_F` (D2D premultiplies into the PBGRA target).

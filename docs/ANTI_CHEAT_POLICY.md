@@ -42,9 +42,10 @@ Mitigations in Leapa:
   `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP`
   (`SetWindowDisplayAffinity` is never called). They never take focus from the game;
   the toast is permanently click-through (`WS_EX_TRANSPARENT`), and the interactive
-  toast position picker strips `WS_EX_TRANSPARENT` only while the user is placing the
-  toast, restoring click-through immediately on confirm/cancel. Input is read with
-  `GetCursorPos` / `GetAsyncKeyState`; the app never synthesizes input.
+  toast position picker and quick-settings panel strip `WS_EX_TRANSPARENT` only while
+  they are open, restoring click-through (and `WS_EX_NOACTIVATE`) immediately on
+  confirm/cancel/dismiss. Input is read with `GetCursorPos` / `GetAsyncKeyState`; the
+  app never synthesizes input.
 - Users are shown which titles are at-risk; Leapa never claims guaranteed invisibility.
 
 ## Windows Security / Defender

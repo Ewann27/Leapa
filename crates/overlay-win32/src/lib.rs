@@ -14,6 +14,9 @@
 //!   restores `WS_EX_TRANSPARENT | WS_EX_NOACTIVATE` immediately on
 //!   confirm/cancel. The chosen position is a [`layout::ToastPlacement`] that
 //!   round-trips through JSON.
+//! - [`QuickPanel`] — compact hotkey-toggleable quick-settings panel (Replay,
+//!   Desktop/Game capture, Mic mute, Replay length, Buffer mode) that emits
+//!   typed [`PanelCommand`]s and only repaints on hover/click/state change.
 //!
 //! Anti-cheat note: when Anti-Cheat Safe Mode is active we do NOT call
 //! `SetWindowDisplayAffinity(WDA_EXCLUDEFROMCAPTURE)` on the overlay (that flag
@@ -23,6 +26,8 @@
 
 mod gfx;
 pub mod layout;
+mod panel;
+pub mod panel_model;
 mod picker;
 mod theme;
 mod toast;
@@ -34,6 +39,10 @@ pub use layout::{
     MonitorRect, SnapResult, ToastAnchor, ToastAnim, ToastKind, ToastPlacement, anchor_position,
     format_duration_label, monitor_index_at, resolve_position, snap_position, toast_animation,
     virtual_rect,
+};
+pub use panel::{QuickPanel, command_buffer_mode, command_seconds};
+pub use panel_model::{
+    PanelCommand, PanelControl, PanelState, ReplayDuration, apply_control, panel_layout,
 };
 pub use picker::{PickerOutcome, PositionPicker};
 pub use toast::ToastWindow;
@@ -69,6 +78,12 @@ pub const OVERLAY_EX_STYLES: u32 = WS_EX_TOPMOST
 /// the overlay receives the pointer; `WS_EX_NOACTIVATE` stays on so the game
 /// keeps focus. Restored to [`OVERLAY_EX_STYLES`] on confirm/cancel.
 pub const PICKER_ACTIVE_EX_STYLES: u32 =
+    WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTBITMAP;
+
+/// Quick-settings panel style **while visible**: interactive (no
+/// `WS_EX_TRANSPARENT`) but never activating. Restored to
+/// [`OVERLAY_EX_STYLES`] immediately on hide.
+pub const PANEL_ACTIVE_EX_STYLES: u32 =
     WS_EX_TOPMOST | WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_NOREDIRECTBITMAP;
 
 /// A toast the daemon can raise after saving a clip (simple title/body form).
@@ -165,5 +180,22 @@ mod tests {
         // Restoring OVERLAY_EX_STYLES brings click-through back.
         assert_eq!(OVERLAY_EX_STYLES & WS_EX_TRANSPARENT, WS_EX_TRANSPARENT);
         assert_eq!(PICKER_ACTIVE_EX_STYLES & WS_EX_TRANSPARENT, 0);
+    }
+
+    #[test]
+    fn panel_active_style_is_interactive_only_while_visible() {
+        assert_eq!(PANEL_ACTIVE_EX_STYLES & WS_EX_TRANSPARENT, 0);
+        for bit in [
+            WS_EX_TOPMOST,
+            WS_EX_LAYERED,
+            WS_EX_NOACTIVATE,
+            WS_EX_TOOLWINDOW,
+            WS_EX_NOREDIRECTBITMAP,
+        ] {
+            assert_eq!(PANEL_ACTIVE_EX_STYLES & bit, bit);
+        }
+        // The hidden/restored style regains click-through.
+        assert_eq!(OVERLAY_EX_STYLES & WS_EX_TRANSPARENT, WS_EX_TRANSPARENT);
+        assert_eq!(OVERLAY_EX_STYLES & WS_EX_NOACTIVATE, WS_EX_NOACTIVATE);
     }
 }
