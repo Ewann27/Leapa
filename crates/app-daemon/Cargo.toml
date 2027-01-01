@@ -7,6 +7,10 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[lib]
+name = "app_daemon"
+path = "src/lib.rs"
+
 [[bin]]
 name = "leapa-daemon"
 path = "src/main.rs"
@@ -15,6 +19,10 @@ path = "src/main.rs"
 name = "replay_cli"
 path = "src/bin/replay_cli.rs"
 
+[[bin]]
+name = "ipc_cli"
+path = "src/bin/ipc_cli.rs"
+
 [dependencies]
 core-types = { workspace = true }
 os-win = { workspace = true }
@@ -22,19 +30,29 @@ capture-engine = { path = "../capture-engine" }
 audio-engine = { path = "../audio-engine" }
 encoder-mft = { path = "../encoder-mft" }
 replay-buffer = { path = "../replay-buffer" }
+overlay-win32 = { path = "../overlay-win32" }
+serde = { workspace = true }
+serde_json = { workspace = true }
 thiserror = { workspace = true }
 windows = { workspace = true, features = [
     "Win32_Foundation",
-    "Win32_UI_WindowsAndMessaging",
+    "Win32_Graphics_Gdi",
+    "Win32_Media_Audio",
+    "Win32_Storage_FileSystem",
     "Win32_System_Console",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Shell",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 # Slice deps (wired as the pipeline is built out):
-# audio-engine = { workspace = true }
 # clip-processor = { workspace = true }
-# overlay-win32 = { workspace = true }
 # tokio = { workspace = true }
 # tracing = { workspace = true }
 # anyhow = { workspace = true }

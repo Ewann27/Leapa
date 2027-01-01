@@ -563,6 +563,61 @@ impl OverlayRenderer {
     }
 }
 
+impl OverlayRenderer {
+    /// Draw the Leapa brand tile full-bleed in a `size`×`size` square: #8B5CF6
+    /// rounded tile (radius 7/32 of size) with the white mark centred at 23/32
+    /// of the tile. Used for the app / system-tray icon (Slice 3c).
+    pub(crate) fn draw_brand_tile(&self, size: f32) -> Result<(), OverlayError> {
+        let s = size;
+        self.fill_rr(
+            0.0,
+            0.0,
+            s,
+            s,
+            s * 7.0 / 32.0,
+            theme::rgba(theme::VIOLET, 1.0),
+        )?;
+        let glyph = s * 23.0 / 32.0;
+        let k = glyph / theme::LOGO_VIEWBOX;
+        let c = s * 0.5;
+        let m = Matrix3x2 {
+            m11: k,
+            m12: 0.0,
+            m21: 0.0,
+            m22: k,
+            m31: c - 32.0 * k,
+            m32: c - 32.0 * k,
+        };
+        self.set_brush(theme::rgba(theme::TEXT, 1.0));
+        unsafe {
+            self.rt.SetTransform(&m);
+            self.rt.DrawGeometry(
+                &self.arc,
+                &self.brush,
+                theme::LOGO_STROKE_TILE,
+                &self.stroke,
+            );
+            self.rt.DrawGeometry(
+                &self.arrow,
+                &self.brush,
+                theme::LOGO_STROKE_TILE,
+                &self.stroke,
+            );
+            let dot = D2D1_ELLIPSE {
+                point: Vector2 {
+                    x: theme::LOGO_DOT.0,
+                    y: theme::LOGO_DOT.1,
+                },
+                radiusX: theme::LOGO_DOT.2,
+                radiusY: theme::LOGO_DOT.2,
+            };
+            self.rt.FillEllipse(&dot, &self.brush);
+            self.rt.SetTransform(&IDENTITY);
+        }
+        Ok(())
+    }
+}
+
 fn make_text_format(
     dwrite: &IDWriteFactory,
     family: &str,

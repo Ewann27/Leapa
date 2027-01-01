@@ -23,7 +23,10 @@ dependencies = [
  "core-types",
  "encoder-mft",
  "os-win",
+ "overlay-win32",
  "replay-buffer",
+ "serde",
+ "serde_json",
  "thiserror",
  "windows",
 ]
@@ -75,6 +78,7 @@ name = "core-types"
 version = "0.1.0"
 dependencies = [
  "serde",
+ "serde_json",
 ]
 
 [[package]]

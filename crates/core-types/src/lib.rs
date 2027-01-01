@@ -148,7 +148,8 @@ pub enum BufferMode {
     Hybrid,
 }
 
-/// Typed commands the UI sends to the daemon over Tauri IPC.
+/// Typed commands the UI sends to the daemon (Tauri IPC or the named-pipe
+/// channel exposed by `app-daemon::ipc` for the lazy-created editor UI).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum IpcCommand {
     StartBuffer {
@@ -168,6 +169,30 @@ pub enum IpcCommand {
         action: HotkeyAction,
         combo: String,
     },
+    /// Save the current replay buffer as a clip right now.
+    SaveClip,
+    /// Pause / resume buffering (Replay On/Off).
+    SetReplayEnabled {
+        enabled: bool,
+    },
+    SetDesktopCapture {
+        enabled: bool,
+    },
+    SetGameCapture {
+        enabled: bool,
+    },
+    /// `true` = mute the microphone.
+    SetMicMuted {
+        muted: bool,
+    },
+    /// Replay ring length in seconds (10..=600).
+    SetReplayDuration {
+        seconds: u32,
+    },
+    /// Live buffer-mode switch (applies to segments pushed afterwards).
+    SetBufferMode {
+        mode: BufferMode,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -180,7 +205,10 @@ pub enum ExportPreset {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum HotkeyAction {
     SaveClip,
+    DropBookmark,
     ToggleRecording,
+    ToggleMic,
+    QuickPanel,
     ToggleOverlay,
 }
 
@@ -205,6 +233,47 @@ pub enum IpcEvent {
         code: String,
         message: String,
     },
+    /// Live statistics pushed roughly once per second.
+    Stats(DaemonStats),
+    /// Full state sent as the first line after a UI client attaches.
+    Snapshot(Box<DaemonSnapshot>),
+}
+
+/// Live daemon statistics (Slice 3c).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonStats {
+    pub replay_enabled: bool,
+    pub desktop_capture: bool,
+    pub game_capture: bool,
+    pub mic_muted: bool,
+    pub replay_duration_secs: u32,
+    pub buffer_mode: BufferMode,
+    pub fps: f32,
+    pub segments: usize,
+    pub buffered_seconds: f32,
+    pub buffer_bytes: u64,
+    pub clips_count: usize,
+    pub clips_bytes: u64,
+    pub webview2_children: u32,
+    pub encoder: String,
+}
+
+/// One saved clip as listed in the UI.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipSummary {
+    pub id: String,
+    pub path: String,
+    pub size_bytes: u64,
+    pub pinned: bool,
+}
+
+/// State snapshot sent to a UI client right after it attaches.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DaemonSnapshot {
+    pub stats: DaemonStats,
+    pub clips: Vec<ClipSummary>,
+    /// Serialized daemon config (`config.json` contents).
+    pub settings: serde_json::Value,
 }
 
 #[cfg(test)]

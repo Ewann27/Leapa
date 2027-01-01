@@ -143,6 +143,38 @@ impl ReplayRing {
         self.next_start_us = start_us;
     }
 
+    /// Change the rolling window (seconds) and byte budget live (Slice 3c quick
+    /// panel / config): immediately re-applies eviction with the new limits.
+    /// Pinned segments are still never evicted.
+    pub fn set_window(&mut self, window_seconds: u32, max_bytes: usize) {
+        self.cfg.window_seconds = window_seconds;
+        self.cfg.max_bytes = max_bytes;
+        self.enforce_limits();
+    }
+
+    /// Switch where **subsequent** segments are stored (RAM / Disk / Hybrid).
+    /// Existing segments keep their current placement; limits are re-applied.
+    pub fn set_mode(&mut self, mode: BufferMode) {
+        self.cfg.mode = mode;
+        self.enforce_limits();
+    }
+
+    /// Current ring limits (window seconds, max bytes).
+    pub fn config(&self) -> &BufferConfig {
+        &self.cfg
+    }
+
+    /// Clear every bookmark pin (e.g. after the bookmarked window was exported
+    /// as a clip, or when a bookmark-protected buffer hits its cap) and
+    /// re-apply eviction limits so the ring rolls again.
+    pub fn unpin_all(&mut self) {
+        self.pinned.clear();
+        for s in self.segments.iter_mut() {
+            s.pinned = false;
+        }
+        self.enforce_limits();
+    }
+
     pub fn len(&self) -> usize {
         self.segments.len()
     }
@@ -689,6 +721,60 @@ mod tests {
             .unwrap();
         assert!(!dir.join("leapa_seg_0.mp4").exists());
         assert!(!dir.join("leapa_seg_0_a0.mp4").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unpin_all_releases_bookmark_protection_and_restores_eviction() {
+        let mut ring = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Ram,
+            window_seconds: 2,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: std::path::PathBuf::from("."),
+        });
+        ring.push(seg_bytes(30), 1_000_000).unwrap();
+        ring.pin_range(0, 1_000_000); // bookmark everything buffered
+        ring.push(seg_bytes(30), 1_000_000).unwrap();
+        ring.push(seg_bytes(30), 1_000_000).unwrap();
+        // Pinned head blocks eviction: the ring grows past the 2 s window.
+        assert_eq!(ring.len(), 3);
+        ring.unpin_all();
+        // Protection released: the ring rolls back to the 2 s window.
+        assert_eq!(ring.len(), 2);
+        assert!(ring.total_duration_us() <= 2_000_000);
+    }
+
+    #[test]
+    fn set_window_evicts_live_and_set_mode_applies_to_new_segments() {
+        let dir = std::env::temp_dir().join("leapa_ring_setwindow_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ring = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Ram,
+            window_seconds: 600,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: dir.clone(),
+        });
+        for _ in 0..4 {
+            ring.push(seg_bytes(30), 1_000_000).unwrap(); // 4 x 1s
+        }
+        assert_eq!(ring.len(), 4);
+        // Shrink the window to 2 s: the two oldest segments are evicted at once.
+        ring.set_window(2, usize::MAX);
+        assert_eq!(ring.len(), 2);
+        assert!(ring.total_duration_us() <= 2_000_000);
+        assert_eq!(ring.config().window_seconds, 2);
+        // Switch to Disk: subsequent segments go to disk, older RAM ones stay in RAM.
+        ring.set_mode(BufferMode::Disk);
+        ring.push(seg_bytes(30), 1_000_000).unwrap();
+        assert_eq!(ring.config().mode, BufferMode::Disk);
+        assert!(
+            dir.join("leapa_seg_4.mp4").exists(),
+            "new segment written to disk"
+        );
+        // Window is 2 s, so pushing the 5th second evicts the oldest again.
+        assert_eq!(ring.len(), 2);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

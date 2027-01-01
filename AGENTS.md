@@ -290,6 +290,56 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   #27272A with knob #A1A1AA; Esc, ×, outside click and hotkey toggle each restored
   click-through (`click_through_at_center=true`).
 
+## CRITICAL headless daemon invariants (Slice 3c, verified on AMD RX 9060 XT / Win10 19045)
+
+- `app-daemon` is now a lib (`app_daemon`) + bins `leapa-daemon` (engine), `replay_cli`,
+  `ipc_cli`. Modules: `config` (`config.json`, serde defaults + `sanitized()` clamps,
+  `quota_bytes()`, `resolve_dir`), `quota` (pure `plan_eviction` + `enforce_quota`),
+  `chime` (in-memory PCM WAV + `PlaySoundW(SND_MEMORY|SND_ASYNC)`), `ipc`, `tray`,
+  `engine`, plus the original `State`/`Daemon` state machine.
+- Quota cleaner: oldest **unpinned** clips first by `modified_ms` (ties by id). Pinned /
+  bookmarked (`Config::pinned_clips`, ids = file names) are never deleted; if pinned clips
+  alone exceed the quota it stops and reports `over_quota` honestly. Only `*.mp4` in the
+  clips folder is considered.
+- Tray: icon = `overlay_win32::render_brand_icon_rgba(32)` (brand tile #8B5CF6 + white
+  mark, straight RGBA; DIB is premultiplied BGRA and is un-premultiplied before
+  returning). `CreateIconIndirect` takes a 32-bpp BGRA DIB + 1-bpp mask; register with
+  `Shell_NotifyIconW(NIM_ADD)` on a message-only (`HWND_MESSAGE`) window; right-click
+  menu via `CreatePopupMenu`/`AppendMenuW`/`TrackPopupMenuEx(TPM_RIGHTBUTTON |
+  TPM_RETURNCMD)` (flags are `u32`), `SetForegroundWindow` + `PostMessageW(WM_NULL)`
+  around it. Menu: Open App · Save Clip · Drop Bookmark · Toggle Replay · Toggle Mic ·
+  Open Clips Folder · Quit. Verified on screen: the 16×16 violet tile appeared in the
+  Windows 10 tray **overflow flyout** (191 violet pixels at 1715..1730 × 1012..1027).
+- IPC: named pipe `\\.\pipe\leapa-daemon`, newline-delimited JSON. Client → daemon:
+  `core_types::IpcCommand` (added SaveClip, SetReplayEnabled/DesktopCapture/GameCapture/
+  MicMuted/ReplayDuration/BufferMode; mirrored in `ui/src/ipc.ts`). Daemon → client:
+  `core_types::IpcEvent` (added `Stats(DaemonStats)` and `Snapshot(Box<DaemonSnapshot>)`;
+  mirrored). First line after attach is `Snapshot` (stats + clips + settings).
+  `windows` 0.101: `ReadFile`/`WriteFile`/`ConnectNamedPipe` need feature
+  `Win32_System_IO`; `CreateNamedPipeW` returns `HANDLE` directly (check `is_invalid()`),
+  `ConnectNamedPipe` "already connected" is `ERROR_PIPE_CONNECTED`. Parse errors reply
+  with `IpcEvent::Error{code:"ipc_parse"}` and keep the connection open.
+- Engine invariants: absolute `next_frame_at` frame schedule (never
+  `last_frame + frame_dur` — that adds processing time to every frame and drops to
+  ~17 fps); empty-segment Finalize guard for video AND AAC writers; cumulative
+  `audio_fed[k]`; audio tracks = discovered app sessions (INCLUDE root PIDs) + mic always
+  (muted via an `AtomicBool` that swaps blocks for zeros so the track timeline stays
+  intact); `--run-seconds` for tests; `webview2_children_of_self()` must stay 0.
+- Bookmark (`Drop Bookmark` / Ctrl+Alt+B) pins the whole buffered window in the ring.
+  Because a pinned head blocks ring eviction, the daemon releases pins after the next
+  Save Clip (export) or when the ring passes 2× its byte budget — `ReplayRing::unpin_all`
+  (new, additive). Without that, a bookmark would grow memory forever.
+- Mic toggle: `Config::mic_on == true` means UNMUTED; toggling uses
+  `new_muted = cfg.mic_on` (do not invert twice — the first version logged the wrong
+  state). Panel mic clicks mute/unmute without an extra toast; hotkey/tray/IPC mic
+  toggles show "Mic muted"/"Mic on" toasts.
+- Live verification (D:\leapa-test\daemon): IPC `Snapshot` + `Stats` stream +
+  `SaveClip` → `ClipSaved`; quota deleted the oldest unpinned clips and kept
+  `old_pinned.mp4`; Ctrl+Alt+B pinned 6 segments and Ctrl+Alt+S exported 14.00 s,
+  releasing the bookmark; Ctrl+Alt+M muted/unmuted; Ctrl+Alt+Q opened the panel and
+  clicks changed replay/mic/duration(120 s)/buffer(Disk), persisted to config.json;
+  Ctrl+Alt+R paused replay; every stats line showed `webview2_children=0`.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

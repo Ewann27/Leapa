@@ -3,19 +3,60 @@
 
 export type MonitorId = number;
 
+export type BufferMode = "Ram" | "Disk" | "Hybrid";
+
 export type IpcCommand =
-  | { StartBuffer: { monitor: MonitorId; mode: "Ram" | "Disk" | "Hybrid" } }
+  | { StartBuffer: { monitor: MonitorId; mode: BufferMode } }
   | { StopBuffer }
   | { SaveBookmark: { seconds_before: number; seconds_after: number } }
   | { ExportClip: { clip_id: string; preset: "Original" | "DiscordCompress" | "Trimmed" } }
-  | { SetHotkey: { action: string; combo: string } };
+  | { SetHotkey: { action: string; combo: string } }
+  | { SaveClip }
+  | { SetReplayEnabled: { enabled: boolean } }
+  | { SetDesktopCapture: { enabled: boolean } }
+  | { SetGameCapture: { enabled: boolean } }
+  | { SetMicMuted: { muted: boolean } }
+  | { SetReplayDuration: { seconds: number } }
+  | { SetBufferMode: { mode: BufferMode } };
+
+export type DaemonStats = {
+  replay_enabled: boolean;
+  desktop_capture: boolean;
+  game_capture: boolean;
+  mic_muted: boolean;
+  replay_duration_secs: number;
+  buffer_mode: BufferMode;
+  fps: number;
+  segments: number;
+  buffered_seconds: number;
+  buffer_bytes: number;
+  clips_count: number;
+  clips_bytes: number;
+  webview2_children: number;
+  encoder: string;
+};
+
+export type ClipSummary = {
+  id: string;
+  path: string;
+  size_bytes: number;
+  pinned: boolean;
+};
+
+export type DaemonSnapshot = {
+  stats: DaemonStats;
+  clips: ClipSummary[];
+  settings: unknown;
+};
 
 export type IpcEvent =
   | { BufferState: { recording: boolean; seconds_buffered: number } }
   | { ClipSaved: unknown }
   | { GameDetected: { exe: string; title: string } }
   | { EncoderFallback: { from: string; to: string; reason: string } }
-  | { Error: { code: string; message: string } };
+  | { Error: { code: string; message: string } }
+  | { Stats: DaemonStats }
+  | { Snapshot: DaemonSnapshot };
 
 export const ipc = {
   async startBuffer() {

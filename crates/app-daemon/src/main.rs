@@ -1,108 +1,72 @@
-//! # app-daemon
-//! Headless orchestration service. Owns the capture/audio/encode/buffer pipeline,
-//! a tray icon, a storage-quota cleaner, and the top-level state machine. The
-//! Tauri shell (`src-tauri/`) forwards typed `IpcCommand`s here and streams
-//! `IpcEvent`s back to the UI.
+//! `leapa-daemon` — headless orchestrator binary (Phase 3, Slice 3c).
+//!
+//! Wires capture + multi-track audio + encoder + replay ring + overlay HUD
+//! (toast + quick panel) + system tray + hotkeys + the named-pipe IPC channel.
+//! Reads `config.json` (created with defaults on first run) and runs until the
+//! tray "Quit" item, Ctrl+C, or `--run-seconds`.
+//!
+//! Run:
+//!   cargo run -p app-daemon --bin leapa-daemon -- --config D:\leapa-test\leapa-config.json
+//!   cargo run -p app-daemon --bin leapa-daemon -- --config D:\leapa-test\leapa-config.json --run-seconds 20
 
-use core_types::{IpcCommand, IpcEvent};
+use std::path::PathBuf;
 
-/// Top-level daemon state machine.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum State {
-    Idle,
-    Buffering,
-    Recording,
-    Processing,
-    Error,
-}
-
-impl State {
-    /// Legal transitions (pure, tested now). Anything else is rejected.
-    pub fn can_go_to(self, next: State) -> bool {
-        use State::*;
-        matches!(
-            (self, next),
-            (Idle, Buffering)
-                | (Buffering, Recording)
-                | (Buffering, Idle)
-                | (Recording, Buffering)
-                | (Recording, Idle)
-                | (Processing, Buffering)
-                | (Processing, Idle)
-                | (_, Error)
-                | (Error, Idle)
-        )
-    }
-}
-
-/// The daemon holds the pipeline and a current state.
-#[derive(Debug)]
-pub struct Daemon {
-    pub state: State,
-}
-
-impl Daemon {
-    pub fn new() -> Self {
-        Self { state: State::Idle }
-    }
-
-    /// Attempt a command; returns the event to emit, or None if no-op.
-    /// OS-facing effects are implemented in slices; transitions are enforced now.
-    pub fn handle(&mut self, cmd: &IpcCommand) -> Option<IpcEvent> {
-        match cmd {
-            IpcCommand::StartBuffer { .. } if self.state.can_go_to(State::Buffering) => {
-                self.state = State::Buffering;
-                Some(IpcEvent::BufferState {
-                    recording: false,
-                    seconds_buffered: 0,
-                })
-            }
-            IpcCommand::StopBuffer if self.state != State::Idle => {
-                self.state = State::Idle;
-                Some(IpcEvent::BufferState {
-                    recording: false,
-                    seconds_buffered: 0,
-                })
-            }
-            _ => None,
-        }
-    }
-}
-
-impl Default for Daemon {
-    fn default() -> Self {
-        Self::new()
-    }
+fn print_usage() {
+    println!(
+        "leapa-daemon — headless orchestrator (Slice 3c)\n\
+         \n\
+         USAGE: leapa-daemon [--config <path>] [--run-seconds <n>]\n\
+         \x20 --config <path>       config.json path (default ./leapa-config.json)\n\
+         \x20 --run-seconds <n>     optional auto-shutdown after n seconds\n\
+         \x20 -h, --help            show this help\n\
+         \n\
+         IPC: named pipe \\\\.\\pipe\\leapa-daemon (newline-delimited JSON:\n\
+         \x20    client sends core_types::IpcCommand, daemon sends IpcEvent lines,\n\
+         \x20    first line after attach is IpcEvent::Snapshot)."
+    );
 }
 
 fn main() {
-    // Slice: init tracing-subscriber with a rotating file sink, build the tray,
-    // start the tokio runtime, and dispatch IPC commands into `Daemon::handle`.
-    let mut daemon = Daemon::new();
-    let _ = daemon.handle(&IpcCommand::StartBuffer {
-        monitor: core_types::MonitorId(0),
-        mode: core_types::BufferMode::Hybrid,
-    });
-    println!("leapa-daemon scaffold: state = {:?}", daemon.state);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn state_machine_allows_buffer_then_record() {
-        let mut d = Daemon::new();
-        let ev = d.handle(&IpcCommand::StartBuffer {
-            monitor: core_types::MonitorId(0),
-            mode: core_types::BufferMode::Hybrid,
-        });
-        assert!(matches!(ev, Some(IpcEvent::BufferState { .. })));
-        assert_eq!(d.state, State::Buffering);
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let mut config = PathBuf::from("leapa-config.json");
+    let mut run_seconds: Option<f32> = None;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--config" => {
+                i += 1;
+                match args.get(i) {
+                    Some(v) => config = PathBuf::from(v),
+                    None => {
+                        eprintln!("error: --config needs a path");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "--run-seconds" => {
+                i += 1;
+                match args.get(i).and_then(|v| v.parse::<f32>().ok()) {
+                    Some(v) => run_seconds = Some(v),
+                    None => {
+                        eprintln!("error: --run-seconds needs a number");
+                        std::process::exit(2);
+                    }
+                }
+            }
+            "-h" | "--help" => {
+                print_usage();
+                return;
+            }
+            other => {
+                eprintln!("error: unknown flag '{other}'\n");
+                print_usage();
+                std::process::exit(2);
+            }
+        }
+        i += 1;
     }
-
-    #[test]
-    fn illegal_transition_rejected() {
-        assert!(!State::Idle.can_go_to(State::Processing));
+    if let Err(e) = app_daemon::engine::run(&config, run_seconds) {
+        eprintln!("leapa-daemon fatal: {e}");
+        std::process::exit(1);
     }
 }

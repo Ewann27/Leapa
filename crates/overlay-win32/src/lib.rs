@@ -25,6 +25,7 @@
 //! and never take focus from the game.
 
 mod gfx;
+mod icon;
 pub mod layout;
 mod panel;
 pub mod panel_model;
@@ -35,6 +36,7 @@ mod win;
 
 use std::path::Path;
 
+pub use icon::{BrandIconImage, render_brand_icon_rgba};
 pub use layout::{
     MonitorRect, SnapResult, ToastAnchor, ToastAnim, ToastKind, ToastPlacement, anchor_position,
     format_duration_label, monitor_index_at, resolve_position, snap_position, toast_animation,
