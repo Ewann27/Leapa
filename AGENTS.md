@@ -572,6 +572,84 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   produced `export plan: … target=Discord 20 MB trim=8.33s crop=full audio=2/2 tracks →
   video 18742 kbps` and the toast; destroy-on-close 1→0 WebView2 children.
 
+## CRITICAL real export backend invariants (Slice 5a, verified on AMD RX 9060 XT / Win10 19045)
+
+- `crates/clip-processor` is now the real exporter on `ffmpeg-sidecar = "2.7.1"`
+  (still **explicit user exports only — never in the live capture loop**). Pure
+  builders + tests in `lib.rs`; execution in `export.rs`.
+- FFmpeg resolver order (`resolve_ffmpeg(cache_dir)`): `LEAPA_FFMPEG` env → exe dir
+  `ffmpeg.exe` / `ffmpeg/ffmpeg.exe` / `ffmpeg/bin/ffmpeg.exe` (bundled LGPL copy) → cache
+  `<config dir>/ffmpeg/ffmpeg.exe` → PATH. Missing → daemon worker runs
+  `download_ffmpeg(cache_dir)` and streams `ExportProgress` stages
+  `Downloading ffmpeg` / `Unpacking ffmpeg`.
+- Download URLs: **primary = BtbN LGPL build**
+  `https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-win64-lgpl.zip`
+  (GitHub CDN, ~4 MB/s here, LGPL), fallback = ffmpeg-sidecar default gyan.dev essentials
+  (GPL, throttled to ~50 KB/s on this network — never rely on it for tests). Uses
+  `ffmpeg_sidecar::download::download_ffmpeg_package_with_progress` +
+  `unpack_ffmpeg_without_extras`; verify `cache_dir/ffmpeg.exe` exists afterwards.
+  `download_ffmpeg` takes `impl FnMut` but ffmpeg-sidecar wants `Fn` → `RefCell` wrapper.
+- **The LGPL build has NO libx264** (it has `h264_amf`, `h264_nvenc`, `h264_qsv`,
+  `h264_mf`, `libopenh264`, and native `aac`). `export.rs` probes
+  `ffmpeg -hide_banner -encoders` (via ffmpeg-sidecar, stdout+stderr) and selects:
+  `libx264` → 2-pass VBR (`mode:"two-pass"`, exact size, up to 3 attempts with 0.88×
+  retry); otherwise hardware H.264 in order `h264_amf, h264_nvenc, h264_qsv, h264_mf,
+  libopenh264` (`mode:"hw-bitrate"`, `-c:v <enc> -b:v <kbps>k -pix_fmt yuv420p`, up to 4
+  attempts with 0.88× retry while the file exceeds the cap; reported `video_kbps` is the
+  REAL average from file size, since AMF undershoots static content). No usable encoder →
+  clean `ExportFailed`.
+- Size math is **decimal MB**: `target_bytes = mb * 1_000_000` (Discord20 = 19.0 MB =
+  19 000 000 B), `target_bitrate_kbps = (mb * 8000 / dur_s) - audio_kbps`. Daemon's
+  `ExportPlanned` estimate now uses the same clip-processor helpers (it previously used
+  MiB). 0.88× retry: `retry_kbps = round(kbps * 0.88).max(100)`; `overshoots(size, cap)`.
+- Crop: `clamp_crop` forces even x/y/w/h inside the frame; `effective_crop_filter` applies
+  clamp → optional `center_to_ratio` (even, centred) → `crop=w:h:x:y`. **21:9 → 16:9 fix:**
+  `IpcCommand::ExportClip` gained `target_aspect: Option<(u32,u32)>`; the UI sends
+  `[16, 9]` when the 21:9 preset is selected (the box stays 21:9 for framing) and the
+  processor centre-crops it to true 16:9 (e.g. 1920×822 → 1460×822 at x=230).
+- Audio: `plan_mix` applies mute / solo (if any audible solo, others silent) / gain
+  (0–200 %, 0 % = silent); `audio_mix_filter` mixes audible tracks into one stereo 48 kHz
+  `[aout]` (`volume` → `amix normalize=0` → `alimiter=limit=0.97` → `aresample=48000`);
+  all-silent → `anullsrc`. Single track = `volume` + `aresample`. Encoded AAC-LC
+  `-b:a <per_track>k -ar 48000 -ac 2`. Original + default mix + >1 tracks sets
+  `keep_tracks` (each recorded `0:a:i` mapped and re-encoded separately).
+- `mode` values: `remux` (Original, untouched, default mix, no crop → `-c copy` +
+  faststart), `smart-trim`, `two-pass`, `hw-bitrate`, `single-pass`. All outputs:
+  `-movflags +faststart -f mp4` (H.264 + AAC).
+- Smart-Trim hybrid (`plan_smart_trim`): only for Original + trimmed + no crop filter +
+  mixed single-track (not `keep_tracks`); keyframes from `clip_keyframes()` (mp4 demux
+  sync samples → seconds, e.g. `[0,2,4,6,8]`). Head `[start, next keyframe)` and tail
+  `[last keyframe, end)` re-encoded to MPEG-TS with the chosen encoder; middle
+  `[k1, k2)` `-c:v copy` to TS; audio seam re-encoded once over `[start, end)` as m4a;
+  concat demuxer (`file '...'` forward slashes) + audio → MP4 `-c copy` faststart. Any
+  failure falls back cleanly to the full re-encode path (logged).
+- Daemon: `ExportClip` validates (invalid crop/trim → `export_invalid`), enforces ONE
+  export at a time (`export_busy` → `Error{code:"export_busy"}`), emits `ExportPlanned`,
+  then runs a worker thread. Output is written to `<temp>/export/work_<id>.mp4` and
+  atomically moved to `clips_dir/<stem>_<tag>[_n].mp4` on success (never shows partial
+  files in Library). Events: `ExportProgress{clip_id, percent, stage, detail}`,
+  `ExportFinished{clip_id, output_path, size_bytes, video_kbps, audio_kbps, passes, mode,
+  over_cap, target_label}`, `ExportFailed{clip_id, message}`, `ExportCanceled{clip_id}`.
+  `CancelExport{clip_id}` sets the flag → ffmpeg child killed/reaped, temp removed.
+- UI Export modal: form → progress (percent, stage, detail, Cancel export) → done
+  (size, real kbps, mode, target; **Copy file** = CF_HDROP via `copyClipToClipboard` of
+  the exported path; Done). Transcript lives in `ui/src/views/EditorView.tsx`.
+- Live verification (`D:\leapa-test\ui5a-probe.ps1`, real clip from `clips-4a`):
+  first export downloaded + unpacked FFmpeg via BtbN LGPL in ~45 s; Discord20 + trim
+  1–6.5 s + crop 1280×720@320,180 + track 1 muted → `mode=hw-bitrate`, 474 137 B
+  (≤ 19 000 000), 1280×720, 5.50 s, H.264 High + AAC 48 kHz stereo, `moov@36 < mdat@6144`
+  (faststart), `ffmpeg -v error -f null -` clean; 22k progress events streamed while
+  downloading (refcount per 119.5 MB) and 4 progress lines for the encode; Original +
+  trim 2–7 s + mixed audio → `mode=smart-trim`, 2 403 616 B, 5.00 s, decode clean;
+  `ExportClip` + `CancelExport` back-to-back → `export canceled`, no file, no temp
+  leftovers; crop outside frame → `export_invalid`. `examples/keyframes.rs` in
+  replay-buffer prints keyframe times for smart-trim debugging.
+- Honest limits: with the LGPL download (no libx264) exact size-fill is not guaranteed —
+  AMD AMF massively undershoots near-static desktop captures (474 KB vs 19 MB cap), so
+  the cap is always respected but files can come out smaller; bundling/PATH-ing an ffmpeg
+  with libx264 switches to true 2-pass. The `SmartTrim` target preset currently uses the
+  19.0 MB bitrate path (no automatic silence/quiet-section detection yet — v2).
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

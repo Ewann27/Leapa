@@ -31,6 +31,7 @@ audio-engine = { path = "../audio-engine" }
 encoder-mft = { path = "../encoder-mft" }
 replay-buffer = { path = "../replay-buffer" }
 overlay-win32 = { path = "../overlay-win32" }
+clip-processor = { path = "../clip-processor" }
 serde = { workspace = true }
 serde_json = { workspace = true }
 thiserror = { workspace = true }

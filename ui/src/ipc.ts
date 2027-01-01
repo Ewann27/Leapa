@@ -33,10 +33,12 @@ export type IpcCommand =
         clip_id: string;
         trim: TrimRange | null;
         crop: CropRect | null;
+        target_aspect: [number, number] | null;
         audio: AudioTrackMix[];
         target: ExportTarget;
       };
     }
+  | { CancelExport: { clip_id: string } }
   | { PinClip: { clip_id: string; pinned: boolean } }
   | { DeleteClip: { clip_id: string } }
   | { OpenClipFolder: { clip_id: string | null } }
@@ -231,6 +233,22 @@ export type IpcEvent =
     }
   | { ClipDeleted: { clip_id: string } }
   | { ExportPlanned: { clip_id: string; target_label: string; video_kbps: number; note: string } }
+  | { ExportProgress: { clip_id: string; percent: number; stage: string; detail: string } }
+  | {
+      ExportFinished: {
+        clip_id: string;
+        output_path: string;
+        size_bytes: number;
+        video_kbps: number;
+        audio_kbps: number;
+        passes: number;
+        mode: string;
+        over_cap: boolean;
+        target_label: string;
+      };
+    }
+  | { ExportFailed: { clip_id: string; message: string } }
+  | { ExportCanceled: { clip_id: string } }
   | { Stats: DaemonStats }
   | { Snapshot: DaemonSnapshot };
 

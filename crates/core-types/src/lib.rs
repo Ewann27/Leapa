@@ -165,8 +165,15 @@ pub enum IpcCommand {
         clip_id: String,
         trim: Option<TrimRange>,
         crop: Option<CropRect>,
+        /// Output aspect constraint, e.g. `(16, 9)` turns a 21:9 selection into
+        /// a true 16:9 center crop.
+        target_aspect: Option<(u32, u32)>,
         audio: Vec<AudioTrackMix>,
         target: ExportTarget,
+    },
+    /// Cancel the running export of `clip_id` (kills ffmpeg, removes partials).
+    CancelExport {
+        clip_id: String,
     },
     SetHotkey {
         action: HotkeyAction,
@@ -448,12 +455,38 @@ pub enum IpcEvent {
     ClipDeleted {
         clip_id: String,
     },
-    /// Reply to the typed `ExportClip` command (Phase 5 executes the encode).
+    /// Reply to the typed `ExportClip` command (export accepted, ffmpeg starting).
     ExportPlanned {
         clip_id: String,
         target_label: String,
         video_kbps: u32,
         note: String,
+    },
+    /// Live export progress (percent 0..=100 overall).
+    ExportProgress {
+        clip_id: String,
+        percent: f32,
+        stage: String,
+        detail: String,
+    },
+    /// Export finished: the file is on disk and listed in the Library.
+    ExportFinished {
+        clip_id: String,
+        output_path: String,
+        size_bytes: u64,
+        video_kbps: u32,
+        audio_kbps: u32,
+        passes: u32,
+        mode: String,
+        over_cap: bool,
+        target_label: String,
+    },
+    ExportFailed {
+        clip_id: String,
+        message: String,
+    },
+    ExportCanceled {
+        clip_id: String,
     },
     /// Live statistics pushed roughly once per second.
     Stats(DaemonStats),

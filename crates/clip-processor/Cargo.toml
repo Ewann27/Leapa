@@ -12,5 +12,4 @@ core-types = { workspace = true }
 thiserror = { workspace = true }
 # tracing = { workspace = true }
 
-# Slice deps:
-# ffmpeg-sidecar = { workspace = true }
+ffmpeg-sidecar = "2.7.1"

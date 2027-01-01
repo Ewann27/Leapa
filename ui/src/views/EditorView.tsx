@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowLeft,
   Check,
+  Copy,
   Crop,
   Download,
   Loader2,
@@ -15,6 +16,7 @@ import {
 } from "lucide-react";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
+  copyClipToClipboard,
   formatMB,
   invokeCommand,
   type AudioTrackMix,
@@ -58,7 +60,7 @@ const TARGETS: { id: TargetId; label: string; sub: string }[] = [
   { id: "FiftyMb", label: "50 MB", sub: "50.0 MB" },
   { id: "HundredMb", label: "100 MB", sub: "100.0 MB" },
   { id: "Original", label: "Original", sub: "source bitrate" },
-  { id: "SmartTrim", label: "Smart-Trim", sub: "quiet parts trimmed · 19.0 MB" },
+  { id: "SmartTrim", label: "Smart-Trim", sub: "fits 19.0 MB · auto-trim v2" },
   { id: "Custom", label: "Custom MB", sub: "your size" },
 ];
 
@@ -74,6 +76,36 @@ function fmt(sec: number): string {
   const m = Math.floor(s / 60);
   const r = s - m * 60;
   return `${String(m).padStart(2, "0")}:${r.toFixed(1).padStart(4, "0")}`;
+}
+
+type ExportResult = {
+  output_path: string;
+  size_bytes: number;
+  video_kbps: number;
+  audio_kbps: number;
+  passes: number;
+  mode: string;
+  over_cap: boolean;
+  target_label: string;
+};
+
+/** Mirror of clip-processor::center_to_ratio (even dims, centered). */
+function centerToRatio(box: Box, num: number, den: number): Box {
+  const r = num / den;
+  const w = box.w - (box.w % 2);
+  const h = box.h - (box.h % 2);
+  let nw: number;
+  let nh: number;
+  if (w / h > r) {
+    nh = h;
+    nw = Math.floor(nh * r) & ~1;
+  } else {
+    nw = w;
+    nh = Math.floor(nw / r) & ~1;
+  }
+  const x = (box.x + Math.floor((w - nw) / 2)) & ~1;
+  const y = (box.y + Math.floor((h - nh) / 2)) & ~1;
+  return { x, y, w: Math.max(2, nw), h: Math.max(2, nh) };
 }
 
 function defaultMix(tracks: ClipAudioTrack[]): Mix {
@@ -120,6 +152,12 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
   const [targetId, setTargetId] = useState<TargetId>("Discord20");
   const [customMb, setCustomMb] = useState(19);
   const [exporting, setExporting] = useState(false);
+  const [progress, setProgress] = useState<{ percent: number; stage: string; detail: string } | null>(
+    null,
+  );
+  const [result, setResult] = useState<ExportResult | null>(null);
+  const [canceling, setCanceling] = useState(false);
+  const [copied, setCopied] = useState(false);
 
   const showToast = useCallback((text: string, kind: Toast["kind"] = "success") => {
     if (toastTimer.current) window.clearTimeout(toastTimer.current);
@@ -152,6 +190,10 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
     setMix({});
     setExportOpen(false);
     setExporting(false);
+    setProgress(null);
+    setResult(null);
+    setCanceling(false);
+    setCopied(false);
     try {
       setSrc(convertFileSrc(clip.path));
     } catch {
@@ -185,11 +227,56 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
         setDur((prev) => (prev > 0 ? prev : d));
       }
     } else if ("ExportPlanned" in evt) {
-      setExporting(false);
-      setExportOpen(false);
-      showToast(`Export planned · ${evt.ExportPlanned.target_label} · ${evt.ExportPlanned.video_kbps.toLocaleString()} kbps`);
+      if (evt.ExportPlanned.clip_id === clip.id) {
+        setProgress((p) => p ?? { percent: 0, stage: "Preparing", detail: "Export accepted" });
+      }
+    } else if ("ExportProgress" in evt) {
+      if (evt.ExportProgress.clip_id === clip.id) {
+        setProgress({
+          percent: evt.ExportProgress.percent,
+          stage: evt.ExportProgress.stage,
+          detail: evt.ExportProgress.detail,
+        });
+      }
+    } else if ("ExportFinished" in evt) {
+      if (evt.ExportFinished.clip_id === clip.id) {
+        const e = evt.ExportFinished;
+        setExporting(false);
+        setCanceling(false);
+        setProgress(null);
+        setCopied(false);
+        setResult({
+          output_path: e.output_path,
+          size_bytes: e.size_bytes,
+          video_kbps: e.video_kbps,
+          audio_kbps: e.audio_kbps,
+          passes: e.passes,
+          mode: e.mode,
+          over_cap: e.over_cap,
+          target_label: e.target_label,
+        });
+        showToast(`Export finished · ${formatMB(e.size_bytes)}`);
+      }
+    } else if ("ExportFailed" in evt) {
+      if (evt.ExportFailed.clip_id === clip.id) {
+        setExporting(false);
+        setCanceling(false);
+        setProgress(null);
+        showToast(evt.ExportFailed.message, "warning");
+      }
+    } else if ("ExportCanceled" in evt) {
+      if (evt.ExportCanceled.clip_id === clip.id) {
+        setExporting(false);
+        setCanceling(false);
+        setProgress(null);
+        showToast("Export cancelled");
+      }
     } else if ("Error" in evt) {
-      if (exporting) setExporting(false);
+      if (exporting) {
+        setExporting(false);
+        setProgress(null);
+        setCanceling(false);
+      }
       if (evt.Error.code.startsWith("clip_")) {
         setTracksError(evt.Error.message);
       }
@@ -380,6 +467,8 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
   const totalKbps = targetMB !== null ? (targetMB * 1024 * 1024 * 8) / trimDur / 1000 : sourceKbps;
   const videoKbps = Math.max(300, Math.round(totalKbps - audioKbps));
   const fullCrop = crop.w === srcW && crop.h === srcH && crop.x === 0 && crop.y === 0;
+  const aspectOut: [number, number] | null = aspect === "21:9" ? [16, 9] : null;
+  const outCrop = aspect === "21:9" && crop.w > 0 ? centerToRatio(crop, 16, 9) : crop;
 
   async function submitExport() {
     if (exporting) return;
@@ -387,20 +476,33 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
       trimIn <= 0.01 && trimOut >= duration - 0.01
         ? null
         : { start_us: Math.round(trimIn * 1e6), end_us: Math.round(trimOut * 1e6) };
-    const cropPayload: CropRect | null = fullCrop
-      ? null
-      : { x: crop.x, y: crop.y, width: crop.w, height: crop.h };
+    const cropPayload: CropRect | null =
+      fullCrop && aspectOut === null ? null : { x: crop.x, y: crop.y, width: crop.w, height: crop.h };
     const audio: AudioTrackMix[] = (tracks ?? []).map((t) => {
       const m = mix[t.index] ?? { muted: false, solo: false, gain: 100 };
       return { index: t.index, muted: m.muted, solo: m.solo, gain_pct: m.gain };
     });
     const target: ExportTarget = targetId === "Custom" ? { Custom: { mb: customClamped } } : targetId;
+    setResult(null);
+    setProgress({ percent: 0, stage: "Preparing", detail: "Sending export command…" });
+    setCanceling(false);
+    setCopied(false);
     setExporting(true);
     try {
-      await invokeCommand({ ExportClip: { clip_id: clip.id, trim, crop: cropPayload, audio, target } });
+      await invokeCommand({
+        ExportClip: {
+          clip_id: clip.id,
+          trim,
+          crop: cropPayload,
+          target_aspect: aspectOut,
+          audio,
+          target,
+        },
+      });
     } catch {
       setExporting(false);
-      showToast("Daemon offline — export not planned", "warning");
+      setProgress(null);
+      showToast("Daemon offline — export not started", "warning");
     }
   }
 
@@ -433,7 +535,12 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
         <button
           type="button"
           className="btn btn-primary h-9 shrink-0 px-4"
-          onClick={() => setExportOpen(true)}
+          onClick={() => {
+            setResult(null);
+            setProgress(null);
+            setCopied(false);
+            setExportOpen(true);
+          }}
           disabled={!link.connected || srcW <= 0}
         >
           <Download size={15} strokeWidth={1.8} />
@@ -818,7 +925,11 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
                 <div className="flex items-center justify-between gap-3">
                   <dt className="text-muted">Crop</dt>
                   <dd className="tabular-nums">
-                    {fullCrop ? "Full frame" : `${crop.w}×${crop.h}`}
+                    {fullCrop
+                      ? "Full frame"
+                      : aspectOut
+                        ? `${outCrop.w}×${outCrop.h} (16:9)`
+                        : `${crop.w}×${crop.h}`}
                   </dd>
                 </div>
                 <div className="flex items-center justify-between gap-3">
@@ -875,7 +986,11 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
               <div className="flex items-center justify-between gap-3">
                 <dt className="text-muted">Crop</dt>
                 <dd className="tabular-nums">
-                  {fullCrop ? "Full frame" : `${crop.w}×${crop.h} at (${crop.x}, ${crop.y})`}
+                  {aspectOut
+                    ? `${outCrop.w}×${outCrop.h} at (${outCrop.x}, ${outCrop.y}) · 16:9 from ${crop.w}×${crop.h}`
+                    : fullCrop
+                      ? "Full frame"
+                      : `${crop.w}×${crop.h} at (${crop.x}, ${crop.y})`}
                 </dd>
               </div>
               <div className="flex items-start justify-between gap-3">
@@ -894,89 +1009,188 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
               </div>
             </dl>
 
-            <div className="mt-4">
-              <div className="text-[12.5px] text-muted">Target size</div>
-              <div className="mt-2 grid grid-cols-2 gap-1.5">
-                {TARGETS.map((t) => {
-                  const active = targetId === t.id;
-                  return (
-                    <button
-                      key={t.id}
-                      type="button"
-                      aria-pressed={active}
-                      onClick={() => setTargetId(t.id)}
-                      className={
-                        "rounded-[10px] px-3 py-2 text-left transition-[transform,background-color] duration-150 ease-out active:scale-[0.97] " +
-                        (active ? "bg-accent text-[color:var(--c-accent-ink)]" : "bg-panel hover:bg-line")
-                      }
-                    >
-                      <span className="block text-[12.5px] font-medium">{t.label}</span>
-                      <span
-                        className={
-                          "mt-0.5 block text-[11px] " + (active ? "opacity-80" : "text-muted")
-                        }
-                      >
-                        {t.sub}
-                      </span>
-                    </button>
-                  );
-                })}
-              </div>
-              {targetId === "Custom" && (
-                <div className="mt-2 flex items-center gap-2">
-                  <input
-                    type="number"
-                    aria-label="Custom target size in MB"
-                    className="field h-9 w-[110px] rounded-[10px] bg-panel px-3 text-right text-[13px] tabular-nums"
-                    min={1}
-                    max={4096}
-                    step={1}
-                    value={customMb}
-                    onChange={(e) => setCustomMb(clamp(Number(e.target.value) || 1, 1, 4096))}
-                  />
-                  <span className="text-[12px] text-muted">MB target</span>
+            {result ? (
+              <div className="mt-4">
+                <div className="rounded-[12px] bg-panel p-4">
+                  <div className="flex items-start gap-2.5">
+                    <Check size={17} strokeWidth={2} className="mt-0.5 shrink-0 text-success" />
+                    <div className="min-w-0">
+                      <div className="font-display text-[14px] font-semibold">Export complete</div>
+                      <div className="mt-0.5 truncate text-[12px] text-muted" title={result.output_path}>
+                        {result.output_path.split(/[\\/]/).pop()}
+                      </div>
+                    </div>
+                  </div>
+                  <div className="mt-3 flex flex-wrap gap-2 text-[12px] tabular-nums text-muted">
+                    <span className="rounded-full bg-surface px-2.5 py-1">{formatMB(result.size_bytes)}</span>
+                    <span className="rounded-full bg-surface px-2.5 py-1">
+                      {result.video_kbps.toLocaleString()} kbps video
+                    </span>
+                    <span className="rounded-full bg-surface px-2.5 py-1">{result.mode}</span>
+                    <span className="rounded-full bg-surface px-2.5 py-1">{result.target_label}</span>
+                  </div>
+                  {result.over_cap && (
+                    <p className="mt-2 text-[11.5px] text-warning">
+                      The file is still slightly above the cap after 0.88× retries.
+                    </p>
+                  )}
+                  <p className="mt-2 text-[11.5px] text-muted">
+                    Saved into the clips folder and listed in Library.
+                  </p>
                 </div>
-              )}
-            </div>
-
-            <div className="mt-4 rounded-[12px] bg-panel p-4">
-              <div className="flex items-baseline justify-between gap-3">
-                <span className="text-[12.5px] text-muted">Estimated video bitrate</span>
-                <span className="font-display text-[20px] font-semibold tabular-nums tracking-[-0.02em]">
-                  ≈ {videoKbps.toLocaleString()} kbps
-                </span>
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-ghost h-10 px-4"
+                    onClick={() => {
+                      copyClipToClipboard(result.output_path)
+                        .then(() => {
+                          setCopied(true);
+                          showToast("Copied — paste into Discord");
+                        })
+                        .catch(() => showToast("Clipboard copy failed", "warning"));
+                    }}
+                  >
+                    {copied ? <Check size={15} strokeWidth={2} /> : <Copy size={15} strokeWidth={1.8} />}
+                    {copied ? "Copied" : "Copy file"}
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary h-10 px-5"
+                    onClick={() => {
+                      setExportOpen(false);
+                      setResult(null);
+                    }}
+                  >
+                    Done
+                  </button>
+                </div>
               </div>
-              <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted tabular-nums">
-                {targetMB !== null
-                  ? `${targetMB.toFixed(1)} MB target · ${trimDur.toFixed(1)} s · audio ${activeTracks}×${perTrackKbps} kbps`
-                  : `Original quality · ${trimDur.toFixed(1)} s · audio ${activeTracks}×${perTrackKbps} kbps`}
-                {targetId === "SmartTrim" && " · quiet moments trimmed to fit (Phase 5)"}
-                {targetId === "Discord20" && " · Discord limit 20 MB, 1 MB headroom"}
-              </p>
-            </div>
+            ) : exporting ? (
+              <div className="mt-4 rounded-[12px] bg-panel p-4">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-[12.5px] text-muted">{progress?.stage ?? "Preparing"}</span>
+                  <span className="font-display text-[20px] font-semibold tabular-nums tracking-[-0.02em]">
+                    {Math.round(progress?.percent ?? 0)}%
+                  </span>
+                </div>
+                <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-surface">
+                  <div
+                    className="h-full rounded-full bg-accent transition-[width] duration-200 ease-out"
+                    style={{ width: `${Math.max(0, Math.min(100, progress?.percent ?? 0))}%` }}
+                  />
+                </div>
+                <p className="mt-2 truncate text-[11.5px] text-muted">
+                  {progress?.detail ?? "Starting ffmpeg…"}
+                </p>
+                <div className="mt-4 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-ghost h-10 px-4"
+                    disabled={canceling}
+                    onClick={() => {
+                      setCanceling(true);
+                      void invokeCommand({ CancelExport: { clip_id: clip.id } }).catch(() => {
+                        setCanceling(false);
+                        showToast("Daemon offline", "warning");
+                      });
+                    }}
+                  >
+                    {canceling ? (
+                      <Loader2 size={15} className="spinner" />
+                    ) : (
+                      <X size={15} strokeWidth={1.8} />
+                    )}
+                    {canceling ? "Cancelling…" : "Cancel export"}
+                  </button>
+                </div>
+              </div>
+            ) : (
+              <>
+                <div className="mt-4">
+                  <div className="text-[12.5px] text-muted">Target size</div>
+                  <div className="mt-2 grid grid-cols-2 gap-1.5">
+                    {TARGETS.map((t) => {
+                      const active = targetId === t.id;
+                      return (
+                        <button
+                          key={t.id}
+                          type="button"
+                          aria-pressed={active}
+                          onClick={() => setTargetId(t.id)}
+                          className={
+                            "rounded-[10px] px-3 py-2 text-left transition-[transform,background-color] duration-150 ease-out active:scale-[0.97] " +
+                            (active ? "bg-accent text-[color:var(--c-accent-ink)]" : "bg-panel hover:bg-line")
+                          }
+                        >
+                          <span className="block text-[12.5px] font-medium">{t.label}</span>
+                          <span
+                            className={
+                              "mt-0.5 block text-[11px] " + (active ? "opacity-80" : "text-muted")
+                            }
+                          >
+                            {t.sub}
+                          </span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                  {targetId === "Custom" && (
+                    <div className="mt-2 flex items-center gap-2">
+                      <input
+                        type="number"
+                        aria-label="Custom target size in MB"
+                        className="field h-9 w-[110px] rounded-[10px] bg-panel px-3 text-right text-[13px] tabular-nums"
+                        min={1}
+                        max={4096}
+                        step={1}
+                        value={customMb}
+                        onChange={(e) => setCustomMb(clamp(Number(e.target.value) || 1, 1, 4096))}
+                      />
+                      <span className="text-[12px] text-muted">MB target</span>
+                    </div>
+                  )}
+                </div>
 
-            <div className="mt-5 flex items-center justify-end gap-2">
-              <button
-                type="button"
-                className="btn btn-ghost h-10 px-4"
-                onClick={() => setExportOpen(false)}
-                disabled={exporting}
-              >
-                Cancel
-              </button>
-              <button
-                type="button"
-                className="btn btn-primary h-10 px-5"
-                onClick={() => void submitExport()}
-                disabled={exporting}
-              >
-                {exporting ? <Loader2 size={15} className="spinner" /> : <Download size={15} strokeWidth={1.8} />}
-                {exporting ? "Planning…" : "Export"}
-              </button>
-            </div>
-            <p className="mt-3 text-[11.5px] text-muted">
-              Phase 5 executes the encode (FFmpeg / clip-processor). No file is written yet.
-            </p>
+                <div className="mt-4 rounded-[12px] bg-panel p-4">
+                  <div className="flex items-baseline justify-between gap-3">
+                    <span className="text-[12.5px] text-muted">Estimated video bitrate</span>
+                    <span className="font-display text-[20px] font-semibold tabular-nums tracking-[-0.02em]">
+                      ≈ {videoKbps.toLocaleString()} kbps
+                    </span>
+                  </div>
+                  <p className="mt-1.5 text-[11.5px] leading-relaxed text-muted tabular-nums">
+                    {targetMB !== null
+                      ? `${targetMB.toFixed(1)} MB target · ${trimDur.toFixed(1)} s · audio ${activeTracks}×${perTrackKbps} kbps`
+                      : `Original quality · ${trimDur.toFixed(1)} s · audio ${activeTracks}×${perTrackKbps} kbps`}
+                    {targetId === "SmartTrim" && " · 2-pass to 19.0 MB (auto quiet-trim lands in v2)"}
+                    {targetId === "Discord20" && " · Discord limit 20 MB, 1 MB headroom"}
+                  </p>
+                </div>
+
+                <div className="mt-5 flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    className="btn btn-ghost h-10 px-4"
+                    onClick={() => setExportOpen(false)}
+                  >
+                    Cancel
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-primary h-10 px-5"
+                    onClick={() => void submitExport()}
+                  >
+                    <Download size={15} strokeWidth={1.8} />
+                    Export
+                  </button>
+                </div>
+                <p className="mt-3 text-[11.5px] text-muted">
+                  ffmpeg runs on a worker thread (on-demand only). If no bundled or PATH copy exists, the
+                  first export downloads it with progress.
+                </p>
+              </>
+            )}
           </div>
         </div>
       )}

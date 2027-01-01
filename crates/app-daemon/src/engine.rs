@@ -55,6 +55,9 @@ use crate::devices;
 use crate::ipc;
 use crate::quota;
 use crate::tray::{TrayCommand, TrayIcon, open_folder, open_folder_select};
+use clip_processor::{
+    ClipError, ExportRequest, target_bitrate_kbps, target_label_of, target_mb_of, target_tag,
+};
 
 const HK_SAVE_CLIP: i32 = 1;
 const HK_BOOKMARK: i32 = 2;
@@ -519,6 +522,37 @@ fn probe_clip_meta(bytes: &[u8]) -> ClipMetaLite {
         audio_tracks: t.len() as u32,
     }
 }
+/// Sorted video keyframe times (seconds) of a saved clip, for smart-trim.
+fn clip_keyframes(bytes: &[u8]) -> Vec<f64> {
+    let Ok(v) = replay_buffer::mp4::demux(bytes) else {
+        return Vec::new();
+    };
+    let ts = v.timescale.max(1) as f64;
+    let mut t = 0f64;
+    let mut out = Vec::new();
+    for s in &v.samples {
+        if s.is_sync {
+            out.push(t / ts);
+        }
+        t += s.duration as f64;
+    }
+    out
+}
+
+/// Non-colliding export output id in the clips folder.
+fn unique_export_id(clips_dir: &Path, source_id: &str, tag: &str) -> String {
+    let stem = source_id
+        .strip_suffix(".mp4")
+        .or_else(|| source_id.strip_suffix(".MP4"))
+        .unwrap_or(source_id);
+    let mut candidate = format!("{stem}_{tag}.mp4");
+    let mut n = 2u32;
+    while clips_dir.join(&candidate).exists() {
+        candidate = format!("{stem}_{tag}_{n}.mp4");
+        n += 1;
+    }
+    candidate
+}
 // ---------------------------------------------------------------------------
 // Runtime
 // ---------------------------------------------------------------------------
@@ -591,6 +625,10 @@ struct Runtime {
     bg_tx: Sender<BgMsg>,
     /// Clip metadata cache: id -> (modified_ms, parsed metadata).
     clip_cache: std::collections::HashMap<String, (u128, ClipMetaLite)>,
+    /// Running exports: clip id -> cancel flag (ffmpeg worker threads).
+    exports: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
+    /// One ffmpeg export at a time (explicit user action, never live capture).
+    export_busy: Arc<AtomicBool>,
     // stats
     started_at: Instant,
     last_stats: Instant,
@@ -1260,15 +1298,38 @@ impl Runtime {
         }
     }
 
-    /// Typed `ExportClip` payload validation + plan (Phase 5 runs the encode).
+    fn cancel_export(&mut self, clip_id: &str) {
+        let flag = self
+            .exports
+            .lock()
+            .ok()
+            .and_then(|m| m.get(clip_id).cloned());
+        if let Some(flag) = flag {
+            flag.store(true, Ordering::SeqCst);
+            println!("export: cancel requested for {clip_id}");
+        }
+    }
+
+    /// Typed `ExportClip` validation + real FFmpeg execution on a worker thread
+    /// (Slice 5a). Never runs in the live capture loop.
+    #[allow(clippy::too_many_arguments)]
     fn handle_export(
         &mut self,
         clip_id: String,
         trim: Option<TrimRange>,
         crop: Option<CropRect>,
+        target_aspect: Option<(u32, u32)>,
         audio: Vec<AudioTrackMix>,
         target: ExportTarget,
     ) {
+        if self.export_busy.load(Ordering::SeqCst) {
+            self.emit(IpcEvent::Error {
+                code: "export_busy".into(),
+                message: "Another export is already running â€” wait for it or cancel it first."
+                    .into(),
+            });
+            return;
+        }
         let Some(id) = valid_clip_id(&clip_id).map(str::to_string) else {
             self.emit(IpcEvent::Error {
                 code: "clip_invalid".into(),
@@ -1312,54 +1373,188 @@ impl Runtime {
         }
         let range_us = trim.map(|t| t.end_us - t.start_us).unwrap_or(dur_us as i64);
         let secs = (range_us as f64 / 1e6).max(0.1);
-        // Effective audio tracks: muted unless soloed when any solo is set;
-        // a 0% gain track is silent too.
-        let any_solo = audio.iter().any(|a| a.solo && !a.muted && a.gain_pct > 0.0);
-        let mut active_audio = 0u32;
-        for i in 0..n_tracks as u32 {
-            let mix = audio.iter().find(|a| a.index == i);
-            let (muted, solo, gain) = mix
-                .map(|m| (m.muted, m.solo, m.gain_pct.clamp(0.0, 200.0)))
-                .unwrap_or((false, false, 100.0));
-            let audible = !muted && gain > 0.0 && (!any_solo || solo);
-            if audible {
-                active_audio += 1;
-            }
-        }
-        let audio_kbps = active_audio * self.eff_audio_kbps;
+        // Planned estimate mirrors the real exporter (decimal MB target).
+        let mix_plan = clip_processor::plan_mix(&audio, n_tracks);
+        let per_track_kbps = self.eff_audio_kbps.clamp(64, 320);
+        let keep_tracks = target_mb_of(&target).is_none() && mix_plan.all_default && n_tracks > 1;
+        let active_audio: u32 = if keep_tracks {
+            n_tracks as u32
+        } else {
+            mix_plan.audible.len() as u32
+        };
+        let audio_kbps = active_audio * per_track_kbps;
         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        let (target_label, target_mb): (String, Option<f64>) = match target {
-            ExportTarget::Discord20 => ("Discord 20 MB".into(), Some(19.0)),
-            ExportTarget::TenMb => ("10 MB".into(), Some(10.0)),
-            ExportTarget::FiftyMb => ("50 MB".into(), Some(50.0)),
-            ExportTarget::HundredMb => ("100 MB".into(), Some(100.0)),
-            ExportTarget::SmartTrim => ("Smart-Trim".into(), Some(19.0)),
-            ExportTarget::Custom { mb } => {
-                let mb = if mb.is_finite() {
-                    mb.clamp(1.0, 4096.0)
-                } else {
-                    19.0
-                };
-                (format!("Custom {mb:.1} MB"), Some(mb))
+        let target_label = target_label_of(&target);
+        let planned_kbps = match target_mb_of(&target) {
+            Some(mb) => target_bitrate_kbps(mb, secs, audio_kbps),
+            None => {
+                (((size_bytes as f64 * 8.0 / secs / 1000.0) - audio_kbps as f64).max(0.0)) as u32
             }
-            ExportTarget::Original => ("Original".into(), None),
         };
-        let total_kbps = match target_mb {
-            Some(mb) => mb * 1024.0 * 1024.0 * 8.0 / secs / 1000.0,
-            None => size_bytes as f64 * 8.0 / secs / 1000.0,
-        };
-        let video_kbps = (total_kbps - audio_kbps as f64).max(300.0).round() as u32;
+        let out_id = unique_export_id(&self.clips_dir, &id, &target_tag(&target));
+        let final_output = self.clips_dir.join(&out_id);
+        let work_dir = self.segtmp.parent().unwrap_or(&self.segtmp).join("export");
+        let temp_output = work_dir.join(format!("work_{out_id}"));
+        let keyframes = clip_keyframes(&bytes);
+        let ffmpeg_cache = self
+            .cfg_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."))
+            .join("ffmpeg");
         println!(
-            "export plan: {id} target={target_label} trim={secs:.2}s crop={} audio={active_audio}/{n_tracks} tracks -> video {video_kbps} kbps",
+            "export start: {id} -> {out_id} target={target_label} trim={secs:.2}s crop={} aspect={} audio={active_audio}/{n_tracks} planned={planned_kbps} kbps",
             crop.map(|c| format!("{}x{}@{},{}", c.width, c.height, c.x, c.y))
-                .unwrap_or_else(|| "full".into())
+                .unwrap_or_else(|| "full".into()),
+            target_aspect
+                .map(|(a, b)| format!("{a}:{b}"))
+                .unwrap_or_else(|| "source".into()),
         );
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut map) = self.exports.lock() {
+            map.insert(id.clone(), cancel_flag.clone());
+        }
+        self.export_busy.store(true, Ordering::SeqCst);
         self.emit(IpcEvent::ExportPlanned {
-            clip_id: id,
-            target_label,
-            video_kbps,
-            note: "Export plan accepted â€” the encoder pipeline arrives in Phase 5; no file was written."
-                .into(),
+            clip_id: id.clone(),
+            target_label: target_label.clone(),
+            video_kbps: planned_kbps,
+            note: "Export started â€” ffmpeg is encoding on a worker thread.".into(),
+        });
+
+        let evt_tx = self.evt_tx.clone();
+        let exports = self.exports.clone();
+        let busy = self.export_busy.clone();
+        let req = ExportRequest {
+            input: path,
+            output: temp_output.clone(),
+            temp_dir: work_dir,
+            source_duration_us: dur_us,
+            source_size_bytes: size_bytes,
+            source_width: vw,
+            source_height: vh,
+            keyframes,
+            trim,
+            crop,
+            target_aspect,
+            audio,
+            audio_tracks: n_tracks,
+            audio_bitrate_kbps: per_track_kbps,
+            target,
+        };
+        std::thread::spawn(move || {
+            let clip_for_evt = id.clone();
+            let mut progress = |p: clip_processor::ExportProgress| {
+                let _ = evt_tx.send(IpcEvent::ExportProgress {
+                    clip_id: clip_for_evt.clone(),
+                    percent: p.percent,
+                    stage: p.stage.label().to_string(),
+                    detail: p.detail,
+                });
+            };
+            let ffmpeg = match clip_processor::resolve_ffmpeg(&ffmpeg_cache) {
+                Ok(p) => Some(p),
+                Err(_) => {
+                    // First export without a local ffmpeg: explicit download.
+                    let mut dl = |dp: clip_processor::DownloadProgress| {
+                        let percent = if dp.total > 0 {
+                            (dp.downloaded as f64 / dp.total as f64 * 100.0) as f32
+                        } else {
+                            0.0
+                        };
+                        let stage = match dp.stage {
+                            clip_processor::DownloadStage::Downloading => "Downloading ffmpeg",
+                            clip_processor::DownloadStage::Unpacking => "Unpacking ffmpeg",
+                        };
+                        let _ = evt_tx.send(IpcEvent::ExportProgress {
+                            clip_id: clip_for_evt.clone(),
+                            percent,
+                            stage: stage.to_string(),
+                            detail: format!(
+                                "{:.1} / {:.1} MB",
+                                dp.downloaded as f64 / 1e6,
+                                dp.total as f64 / 1e6
+                            ),
+                        });
+                    };
+                    match clip_processor::download_ffmpeg(&ffmpeg_cache, &mut dl) {
+                        Ok(p) => Some(p),
+                        Err(e) => {
+                            let _ = evt_tx.send(IpcEvent::ExportFailed {
+                                clip_id: clip_for_evt.clone(),
+                                message: format!("ffmpeg is not available: {e}"),
+                            });
+                            if let Ok(mut m) = exports.lock() {
+                                m.remove(&clip_for_evt);
+                            }
+                            busy.store(false, Ordering::SeqCst);
+                            return;
+                        }
+                    }
+                }
+            };
+            let result = match ffmpeg {
+                Some(ff) => clip_processor::run_export(&ff, &req, &mut progress, &cancel_flag),
+                None => Err(ClipError::MissingBinary("no ffmpeg".into())),
+            };
+            match result {
+                Ok(outcome) => {
+                    if let Some(parent) = final_output.parent() {
+                        let _ = std::fs::create_dir_all(parent);
+                    }
+                    match std::fs::rename(&outcome.output, &final_output) {
+                        Ok(()) => {
+                            println!(
+                                "export finished: {} ({:.1} MB, {} kbps, {} audio tracks muted/silent-aware, mode={}, passes={}, over_cap={})",
+                                final_output.display(),
+                                outcome.size_bytes as f64 / 1e6,
+                                outcome.video_kbps,
+                                outcome.audio_kbps,
+                                outcome.mode,
+                                outcome.passes,
+                                outcome.over_cap
+                            );
+                            let _ = evt_tx.send(IpcEvent::ExportFinished {
+                                clip_id: clip_for_evt.clone(),
+                                output_path: final_output.to_string_lossy().to_string(),
+                                size_bytes: outcome.size_bytes,
+                                video_kbps: outcome.video_kbps,
+                                audio_kbps: outcome.audio_kbps,
+                                passes: outcome.passes as u32,
+                                mode: outcome.mode.to_string(),
+                                over_cap: outcome.over_cap,
+                                target_label: outcome.target_label,
+                            });
+                        }
+                        Err(e) => {
+                            let _ = evt_tx.send(IpcEvent::ExportFailed {
+                                clip_id: clip_for_evt.clone(),
+                                message: format!(
+                                    "could not move export into the clips folder: {e}"
+                                ),
+                            });
+                        }
+                    }
+                }
+                Err(ClipError::Cancelled) => {
+                    let _ = std::fs::remove_file(&req.output);
+                    let _ = evt_tx.send(IpcEvent::ExportCanceled {
+                        clip_id: clip_for_evt.clone(),
+                    });
+                    println!("export canceled: {clip_for_evt}");
+                }
+                Err(e) => {
+                    let _ = evt_tx.send(IpcEvent::ExportFailed {
+                        clip_id: clip_for_evt.clone(),
+                        message: e.to_string(),
+                    });
+                    println!("export failed: {clip_for_evt}: {e}");
+                }
+            }
+            if let Ok(mut m) = exports.lock() {
+                m.remove(&clip_for_evt);
+            }
+            busy.store(false, Ordering::SeqCst);
         });
     }
     fn handle_ipc(&mut self, cmd: IpcCommand) {
@@ -1419,11 +1614,13 @@ impl Runtime {
                 clip_id,
                 trim,
                 crop,
+                target_aspect,
                 audio,
                 target,
             } => {
-                self.handle_export(clip_id, trim, crop, audio, target);
+                self.handle_export(clip_id, trim, crop, target_aspect, audio, target);
             }
+            IpcCommand::CancelExport { clip_id } => self.cancel_export(&clip_id),
             IpcCommand::ListClips => {
                 let _ = self.refresh_snapshot();
                 let clips = self
@@ -1985,6 +2182,8 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         hotkey_status,
         bg_tx,
         clip_cache: std::collections::HashMap::new(),
+        exports: Arc::new(Mutex::new(std::collections::HashMap::new())),
+        export_busy: Arc::new(AtomicBool::new(false)),
         started_at: Instant::now(),
         last_stats: Instant::now(),
         stats_ticks: 0,
