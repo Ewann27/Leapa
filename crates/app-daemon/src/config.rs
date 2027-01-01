@@ -106,6 +106,8 @@ pub struct Config {
     pub theme_id: String,
     /// Clip ids (file names) protected from the storage quota cleaner.
     pub pinned_clips: Vec<String>,
+    /// Clip ids that were saved while a bookmark was pending.
+    pub bookmarked_clips: Vec<String>,
     /// Optional soft confirmation chime on clip save (Exclusive Fullscreen users).
     pub chime_on_save: bool,
     /// Composite the mouse cursor into captured frames.
@@ -142,6 +144,7 @@ impl Default for Config {
             toast_placement: ToastPlacement::default(),
             theme_id: DEFAULT_THEME_ID.to_string(),
             pinned_clips: Vec::new(),
+            bookmarked_clips: Vec::new(),
             chime_on_save: false,
             capture_cursor: true,
             output_device_id: String::new(),
@@ -211,9 +214,12 @@ impl Config {
         if self.temp_dir.as_os_str().is_empty() {
             self.temp_dir = PathBuf::from("leapa-tmp");
         }
-        // Drop duplicate pinned ids while keeping order.
+        // Drop duplicate ids while keeping order.
         let mut seen = std::collections::HashSet::new();
         self.pinned_clips.retain(|id| seen.insert(id.clone()));
+        let mut seen_bm = std::collections::HashSet::new();
+        self.bookmarked_clips
+            .retain(|id| seen_bm.insert(id.clone()));
         self
     }
 

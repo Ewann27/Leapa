@@ -144,6 +144,16 @@ impl Bridge {
                             path: meta.file_path.clone(),
                             size_bytes: meta.size_bytes,
                             pinned: false,
+                            bookmarked: false,
+                            duration_us: meta
+                                .range
+                                .end_us
+                                .saturating_sub(meta.range.start_us)
+                                .max(0) as u64,
+                            created_unix_ms: meta.created_unix_ms.max(0) as u64,
+                            width: meta.encoder.resolution.width,
+                            height: meta.encoder.resolution.height,
+                            audio_tracks: 0,
                         },
                     );
                 }

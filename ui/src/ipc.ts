@@ -25,9 +25,22 @@ export type IpcCommand =
   | "ListAudioSessions"
   | "ListOutputDevices"
   | "PickToastPosition"
+  | "ListClips"
   | { StartBuffer: { monitor: MonitorId; mode: BufferMode } }
   | { SaveBookmark: { seconds_before: number; seconds_after: number } }
-  | { ExportClip: { clip_id: string; preset: "Original" | "DiscordCompress" | "Trimmed" } }
+  | {
+      ExportClip: {
+        clip_id: string;
+        trim: TrimRange | null;
+        crop: CropRect | null;
+        audio: AudioTrackMix[];
+        target: ExportTarget;
+      };
+    }
+  | { PinClip: { clip_id: string; pinned: boolean } }
+  | { DeleteClip: { clip_id: string } }
+  | { OpenClipFolder: { clip_id: string | null } }
+  | { GetClipTracks: { clip_id: string } }
   | { SetHotkey: { action: HotkeyAction; combo: string } }
   | { SetReplayEnabled: { enabled: boolean } }
   | { SetDesktopCapture: { enabled: boolean } }
@@ -74,6 +87,33 @@ export type ClipSummary = {
   path: string;
   size_bytes: number;
   pinned: boolean;
+  bookmarked: boolean;
+  duration_us: number;
+  created_unix_ms: number;
+  width: number;
+  height: number;
+  audio_tracks: number;
+};
+
+export type TrimRange = { start_us: number; end_us: number };
+export type CropRect = { x: number; y: number; width: number; height: number };
+export type AudioTrackMix = { index: number; muted: boolean; solo: boolean; gain_pct: number };
+export type ExportTarget =
+  | "Discord20"
+  | "TenMb"
+  | "FiftyMb"
+  | "HundredMb"
+  | "Original"
+  | "SmartTrim"
+  | { Custom: { mb: number } };
+
+export type ClipAudioTrack = {
+  index: number;
+  codec: string;
+  sample_rate: number;
+  channels: number;
+  duration_ms: number;
+  bytes: number;
 };
 
 export type HotkeyStatus = {
@@ -179,6 +219,18 @@ export type IpcEvent =
   | { OutputDevices: OutputDeviceInfo[] }
   | { FolderPicked: { kind: FolderKind; path: string | null } }
   | { ToastPlacementPicked: { confirmed: boolean; anchor: string } }
+  | { Clips: ClipSummary[] }
+  | {
+      ClipTracks: {
+        clip_id: string;
+        duration_us: number;
+        width: number;
+        height: number;
+        tracks: ClipAudioTrack[];
+      };
+    }
+  | { ClipDeleted: { clip_id: string } }
+  | { ExportPlanned: { clip_id: string; target_label: string; video_kbps: number; note: string } }
   | { Stats: DaemonStats }
   | { Snapshot: DaemonSnapshot };
 
@@ -223,6 +275,18 @@ export async function fetchEncoderCaps(): Promise<EncoderCapsDto | null> {
   if (!hasTauri()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<EncoderCapsDto>("encoder_caps");
+}
+
+/** Media Foundation frame grab as a PNG data URL (falls back to a poster in UI). */
+export async function clipThumbnail(path: string, maxW = 320): Promise<string> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<string>("clip_thumbnail", { path, maxW });
+}
+
+/** Put the clip on the OS clipboard as CF_HDROP (File Explorer / Discord paste). */
+export async function copyClipToClipboard(path: string): Promise<void> {
+  const { invoke } = await import("@tauri-apps/api/core");
+  await invoke("copy_clip_to_clipboard", { path });
 }
 
 /** Subscribe to every daemon `IpcEvent` forwarded by the shell. */

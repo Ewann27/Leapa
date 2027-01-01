@@ -12,6 +12,10 @@
 //! NEVER silently stops: init/encode failures return typed errors the daemon
 //! turns into `IpcEvent::EncoderFallback`.
 
+pub mod thumb;
+
+pub use thumb::{Thumbnail, grab_thumbnail_rgba};
+
 use core_types::{EncoderConfig, EncoderVendor};
 use windows::Win32::Media::MediaFoundation::{
     IMFActivate, IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample,

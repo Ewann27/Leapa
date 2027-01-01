@@ -21,10 +21,18 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["custom-protocol"] }
+tauri = { version = "2", features = ["custom-protocol", "protocol-asset"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+png = "0.17"
 core-types = { path = "../crates/core-types" }
 app-daemon = { path = "../crates/app-daemon" }
 encoder-mft = { path = "../crates/encoder-mft" }
-windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_IO"] }
+windows = { version = "0.101", features = [
+    "Win32_Foundation",
+    "Win32_System_DataExchange",
+    "Win32_System_IO",
+    "Win32_System_Memory",
+    "Win32_System_Ole",
+    "Win32_System_Pipes",
+] }

@@ -365,3 +365,21 @@ pub fn open_folder(path: &Path) -> bool {
     };
     result.0 as usize > 32
 }
+
+/// Open Explorer with `path` selected (`explorer.exe /select,"path"`).
+pub fn open_folder_select(path: &Path) -> bool {
+    let exe = wide("explorer.exe");
+    let params = wide(&format!("/select,\"{}\"", path.display()));
+    let verb = w!("open");
+    let result = unsafe {
+        ShellExecuteW(
+            None,
+            verb,
+            PCWSTR(exe.as_ptr()),
+            PCWSTR(params.as_ptr()),
+            PCWSTR::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    result.0 as usize > 32
+}

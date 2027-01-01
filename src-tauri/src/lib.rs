@@ -7,6 +7,7 @@
 //! daemon tray stays the single resident process while recording.
 
 mod bridge;
+mod clips;
 
 use std::sync::Arc;
 
@@ -64,7 +65,9 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             daemon_state,
             dispatch,
-            encoder_caps
+            encoder_caps,
+            clips::clip_thumbnail,
+            clips::copy_clip_to_clipboard
         ])
         .run(tauri::generate_context!())
         .expect("error while running Leapa");

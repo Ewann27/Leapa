@@ -493,6 +493,85 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   `theme_id=midnight-slate` and canvas px became 11,17,32; destroy-on-close 1→0; relaunch
   in minimal-daylight rendered canvas 250,250,250; restored obsidian-violet.
 
+## CRITICAL Clip Library / Editor invariants (Slice 4c, verified on AMD RX 9060 XT / Win10 19045)
+
+- New IPC (mirrored in `ui/src/ipc.ts`): commands `ListClips`, `PinClip{clip_id,pinned}`,
+  `DeleteClip{clip_id}`, `OpenClipFolder{clip_id: Option}`, `GetClipTracks{clip_id}`, and
+  `ExportClip{clip_id, trim: Option<TrimRange{start_us,end_us}>, crop: Option<CropRect{x,y,width,height}>,
+  audio: Vec<AudioTrackMix{index,muted,solo,gain_pct}>, target: ExportTarget}`.
+  Events: `Clips(Vec<ClipSummary>)`, `ClipTracks{clip_id,duration_us,width,height,tracks}`,
+  `ClipDeleted{clip_id}`, `ExportPlanned{clip_id,target_label,video_kbps,note}`. Types
+  `TrimRange`, `CropRect`, `AudioTrackMix`, `ExportTarget` (`Discord20|TenMb|FiftyMb|
+  HundredMb|Original|SmartTrim|Custom{mb}`), `ClipAudioTrack{index,codec,sample_rate,
+  channels,duration_ms,bytes}`. `ClipSummary` gained `bookmarked`, `duration_us`,
+  `created_unix_ms`, `width`, `height`, `audio_tracks` (all `#[serde(default)]`).
+- Clip ids are bare `.mp4` file names: `valid_clip_id` rejects empty, non-`.mp4`, `/`, `\`,
+  `:`, `..` (`Error{code:"clip_invalid"}`); missing file → `clip_not_found`. Never join an
+  unvalidated client id onto `clips_dir`.
+- `Config.bookmarked_clips: Vec<String>` (deduped independently of `pinned_clips`): a clip
+  saved while a bookmark was pending (`self.bookmarked`) is recorded there → Library
+  "Bookmarked" filter; `DeleteClip` removes ids from both lists + `clip_cache`.
+- `refresh_snapshot()` enriches clips through `probe_clip(bytes)` (`replay_buffer::mp4::
+  demux` + `demux_audio_tracks`), cached in `Runtime.clip_cache: HashMap<id,
+  (modified_ms, ClipMetaLite)>` so unchanged files are not re-parsed every second. mp4a
+  box layout: 8-byte box header + AudioSampleEntry v0 → **channelcount at entry[24..26],
+  samplerate (16.16) at entry[32..36]** (offsets 18/26 were wrong → 0); fallback channels
+  2 / timescale. Verified on real clip: `1920x1080 8.33s 2 audio track(s)`, 48 kHz stereo.
+- Export planning lives in `Runtime::handle_export` (Phase 5 executes it): validates trim
+  (`end > start >= 0`) and crop (inside frame when size known → else `export_invalid`),
+  computes active audio tracks (muted unless soloed when any solo is set; gain 0 = silent)
+  × `eff_audio_kbps`, target MiB (`Discord20` → **19.0 MiB** headroom under Discord 20 MB,
+  `TenMb/FiftyMb/HundredMb`, `Custom` clamped 1..4096, `SmartTrim` → 19.0 MiB label
+  "Smart-Trim", `Original` uses source kbps from file size ÷ duration),
+  `video_kbps = max(300, round(target*1024²*8/secs/1000 − audio_kbps))`, prints
+  `export plan: …` and emits `ExportPlanned` with an honest note (no file written yet).
+  Verified: Discord20 4 s trim = 39654 kbps; UI default on 8.33 s clip = 18742 kbps.
+- `OpenClipFolder` → `tray::open_folder_select` (`explorer.exe /select,"path"`) for a clip,
+  `tray::open_folder` for the folder.
+- Thumbnails: `encoder_mft::grab_thumbnail_rgba(path, max_w)` (`crates/encoder-mft/src/
+  thumb.rs`) uses `IMFSourceReader` with `MFVideoFormat_RGB32` on
+  `MF_SOURCE_READER_FIRST_VIDEO_STREAM`, reads `MF_MT_FRAME_SIZE` +
+  `MF_MT_DEFAULT_STRIDE` (negative stride = bottom-up) and nearest-downscales to RGBA.
+  `src-tauri` `clip_thumbnail(path, maxW)` encodes PNG (`png` crate) + hand-rolled base64
+  → `data:image/png;base64,…`; the UI falls back to a clean poster icon on any error.
+- Video preview: Tauri `assetProtocol` enabled (`tauri` feature `protocol-asset`,
+  `tauri.conf.json` `security.assetProtocol: { enable: true, scope: ["**"] }`), CSP adds
+  `media-src 'self' blob: asset: http://asset.localhost` and
+  `img-src … asset: http://asset.localhost`. UI uses `convertFileSrc(clip.path)` in
+  `<video>`; H.264 MP4 plays in WebView2 on this Win10 box.
+- `src-tauri/src/clips.rs` also implements real `CF_HDROP` clipboard copy
+  (`copy_clip_to_clipboard(path)`): 20-byte DROPFILES header (pFiles=20, fWide=TRUE) + UTF-16
+  path + double NUL, `OpenClipboard(None)`/`EmptyClipboard`/`GlobalAlloc(GMEM_MOVEABLE)`/
+  `SetClipboardData(CF_HDROP, …)` (`CF_HDROP` lives in **Win32::System::Ole**, `GlobalFree`
+  in **Win32::Foundation**, `HGLOBAL` wrapper needed for free). Verified live:
+  `Get-Clipboard -Format FileDropList` returned the clip path after clicking Copy.
+- UI: `views/LibraryView.tsx` (search + All/Pinned/Bookmarked pills, responsive
+  `repeat(auto-fill,minmax(264px,1fr))` grid, MF thumbnail with duration/audio-count/pin/
+  bookmark badges, Open in Editor · Pin/Unpin · Open Folder · Copy · Delete with inline
+  `Delete this clip?` confirm; clipboard copy toasts) and `views/EditorView.tsx` (HTML5
+  video preview with custom transport: play/pause, tabular time `mm:ss.d`, seek slider,
+  speed cycle 1→1.5→2→0.5×, playback clamped to trim; interactive crop box with move + 4
+  corner handles, aspect presets Free/16:9/21:9→16:9/9:16/1:1 (`21:9 → 16:9` = 21/9 crop
+  region, note shown in plan), exact source-pixel readout + Reset; trim timeline with
+  draggable in/out handles (keyboard ←/→, Shift = 1 s) that seek the preview live and show
+  In/Out/Selected; audio mixer rows labelled `Mic` for the last track and `App 1..n` for
+  the rest with M/S toggles + 0–200 % volume slider + "Silent" state, honest note that
+  WebView2 preview decodes track 0 only; Export modal with trim/crop/audio summary, 7
+  target presets + Custom MB, live `≈ N kbps` estimate, typed `ExportClip` submit).
+  Sidebar Library is enabled; Editor enables once a clip is chosen; `App.tsx` keeps the
+  editor clip fresh from `clips`. Buttons 0.97 press scale, sliders use `.range` (1.12×
+  thumb stretch), modal 180 ms ease-out (`modal-in`) over 150 ms overlay.
+- Live verification (`D:\leapa-test\ui4c-probe.ps1`, shots `overlay-shot\ui4c_*.png`, real
+  clips copied from `clips-4a`): ListClips enriched fields; GetClipTracks 2 tracks /
+  48 kHz / stereo; PinClip persisted; ExportClip Discord20 39654 kbps, Custom 5 MB
+  4649 kbps; invalid id + missing clip errors; DeleteClip removed file + emitted event;
+  Library rendered with MF thumbnail (colour variety 108 in the card thumb region);
+  CF_HDROP clipboard contained the clip path; Editor rendered the video frame (variety 472)
+  and daemon logged `clip probe: … 8.33s 2 audio track(s)`; Export modal opened over the
+  dimmed page (sidebar surface 17→8), clicking the violet Export button (client 784, 668)
+  produced `export plan: … target=Discord 20 MB trim=8.33s crop=full audio=2/2 tracks →
+  video 18742 kbps` and the toast; destroy-on-close 1→0 WebView2 children.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

@@ -163,7 +163,10 @@ pub enum IpcCommand {
     },
     ExportClip {
         clip_id: String,
-        preset: ExportPreset,
+        trim: Option<TrimRange>,
+        crop: Option<CropRect>,
+        audio: Vec<AudioTrackMix>,
+        target: ExportTarget,
     },
     SetHotkey {
         action: HotkeyAction,
@@ -263,6 +266,77 @@ pub enum IpcCommand {
     SetTheme {
         theme_id: String,
     },
+    /// Enumerate saved clips with duration / size / audio-track count.
+    ListClips,
+    /// Protect (`pinned: true`) or release a clip from the quota cleaner
+    /// (persisted in `config.pinned_clips`).
+    PinClip {
+        clip_id: String,
+        pinned: bool,
+    },
+    /// Delete one clip file from the clips folder (clip id = file name only).
+    DeleteClip {
+        clip_id: String,
+    },
+    /// Open Explorer at the clips folder, or with the clip selected.
+    OpenClipFolder {
+        clip_id: Option<String>,
+    },
+    /// Probe the MP4 structure: video size/duration + every `mp4a` track.
+    GetClipTracks {
+        clip_id: String,
+    },
+}
+
+/// Trim range of a clip in microseconds from the clip start.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TrimRange {
+    pub start_us: i64,
+    pub end_us: i64,
+}
+
+/// Crop rectangle in source pixels.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Per-audio-track mix instruction (index = 0-based audio track order).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct AudioTrackMix {
+    pub index: u32,
+    pub muted: bool,
+    pub solo: bool,
+    pub gain_pct: f32,
+}
+
+/// Export target preset (Slice 4c payload; Phase 5 executes it).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub enum ExportTarget {
+    /// Discord limit with headroom: targets 19.0 MiB.
+    Discord20,
+    TenMb,
+    FiftyMb,
+    HundredMb,
+    Original,
+    SmartTrim,
+    Custom {
+        mb: f64,
+    },
+}
+
+/// One recorded `mp4a` audio track of a saved clip.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ClipAudioTrack {
+    pub index: u32,
+    pub codec: String,
+    pub sample_rate: u32,
+    pub channels: u16,
+    pub duration_ms: u64,
+    pub bytes: u64,
 }
 
 /// Which folder a `PickFolder` dialog edits.
@@ -360,6 +434,27 @@ pub enum IpcEvent {
         confirmed: bool,
         anchor: String,
     },
+    /// Reply to `ListClips`.
+    Clips(Vec<ClipSummary>),
+    /// Reply to `GetClipTracks`.
+    ClipTracks {
+        clip_id: String,
+        duration_us: u64,
+        width: u32,
+        height: u32,
+        tracks: Vec<ClipAudioTrack>,
+    },
+    /// Reply after a clip was removed with `DeleteClip`.
+    ClipDeleted {
+        clip_id: String,
+    },
+    /// Reply to the typed `ExportClip` command (Phase 5 executes the encode).
+    ExportPlanned {
+        clip_id: String,
+        target_label: String,
+        video_kbps: u32,
+        note: String,
+    },
     /// Live statistics pushed roughly once per second.
     Stats(DaemonStats),
     /// Full state sent as the first line after a UI client attaches.
@@ -394,6 +489,19 @@ pub struct ClipSummary {
     pub path: String,
     pub size_bytes: u64,
     pub pinned: bool,
+    /// Saved while a bookmark was pending (clip saved from a bookmark).
+    #[serde(default)]
+    pub bookmarked: bool,
+    #[serde(default)]
+    pub duration_us: u64,
+    #[serde(default)]
+    pub created_unix_ms: u64,
+    #[serde(default)]
+    pub width: u32,
+    #[serde(default)]
+    pub height: u32,
+    #[serde(default)]
+    pub audio_tracks: u32,
 }
 
 /// State snapshot sent to a UI client right after it attaches.

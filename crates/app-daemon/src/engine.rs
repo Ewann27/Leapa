@@ -22,9 +22,9 @@ use audio_engine::{
 };
 use capture_engine::{AdapterLuidArg, DxgiDuplication, to_nv12};
 use core_types::{
-    AudioConfig, AudioSessionInfo, ClipMetadata, ClipSummary, DaemonSnapshot, DaemonStats,
-    EncoderConfig, FolderKind, HotkeyAction, HotkeyStatus, IpcCommand, IpcEvent, MonitorId,
-    Resolution, TimeRange, VideoCodec,
+    AudioConfig, AudioSessionInfo, AudioTrackMix, ClipAudioTrack, ClipMetadata, ClipSummary,
+    CropRect, DaemonSnapshot, DaemonStats, EncoderConfig, ExportTarget, FolderKind, HotkeyAction,
+    HotkeyStatus, IpcCommand, IpcEvent, MonitorId, Resolution, TimeRange, TrimRange, VideoCodec,
 };
 use encoder_mft::{AacTrackWriter, H264SinkWriter, nearest_supported_aac_bitrate};
 use os_win::GpuVendor;
@@ -54,7 +54,7 @@ use crate::config::{
 use crate::devices;
 use crate::ipc;
 use crate::quota;
-use crate::tray::{TrayCommand, TrayIcon, open_folder};
+use crate::tray::{TrayCommand, TrayIcon, open_folder, open_folder_select};
 
 const HK_SAVE_CLIP: i32 = 1;
 const HK_BOOKMARK: i32 = 2;
@@ -442,6 +442,84 @@ fn unregister_hotkeys() {
 }
 
 // ---------------------------------------------------------------------------
+// Clip library helpers (Slice 4c)
+// ---------------------------------------------------------------------------
+
+/// A clip id is a bare `.mp4` file name inside the clips folder.
+fn valid_clip_id(id: &str) -> Option<&str> {
+    let id = id.trim();
+    if id.is_empty() || !id.to_ascii_lowercase().ends_with(".mp4") {
+        return None;
+    }
+    if id.contains('/') || id.contains('\\') || id.contains(':') || id.contains("..") {
+        return None;
+    }
+    Some(id)
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct ClipMetaLite {
+    duration_us: u64,
+    width: u32,
+    height: u32,
+    audio_tracks: u32,
+}
+
+/// Parse a saved clip: video duration/size + every `mp4a` track. Never fails:
+/// a damaged or foreign file simply reports zero duration / no tracks.
+fn probe_clip(bytes: &[u8]) -> (u64, u32, u32, Vec<ClipAudioTrack>) {
+    let mut duration_us = 0u64;
+    let mut width = 0u32;
+    let mut height = 0u32;
+    if let Ok(v) = replay_buffer::mp4::demux(bytes) {
+        let units: u64 = v.samples.iter().map(|s| s.duration as u64).sum();
+        duration_us = (units as f64 / v.timescale.max(1) as f64 * 1e6) as u64;
+        width = v.width as u32;
+        height = v.height as u32;
+    }
+    let mut tracks = Vec::new();
+    if let Ok(audio) = replay_buffer::mp4::demux_audio_tracks(bytes) {
+        for (i, a) in audio.iter().enumerate() {
+            let ts = a.timescale.max(1) as u64;
+            let units: u64 = a.samples.iter().map(|s| s.duration as u64).sum();
+            let bytes_sum: u64 = a.samples.iter().map(|s| s.data.len() as u64).sum();
+            let entry = &a.entry;
+            // mp4a box header (8) + AudioSampleEntry v0: reserved[6] + dataref(2)
+            // + reserved[8] => channelcount at 24, samplerate (16.16) at 32.
+            let channels = if entry.len() >= 26 {
+                u16::from_be_bytes([entry[24], entry[25]])
+            } else {
+                0
+            };
+            let rate = if entry.len() >= 36 {
+                u32::from_be_bytes([entry[32], entry[33], entry[34], entry[35]]) >> 16
+            } else {
+                0
+            };
+            let sample_rate = if rate == 0 { a.timescale } else { rate };
+            tracks.push(ClipAudioTrack {
+                index: i as u32,
+                codec: "AAC-LC".to_string(),
+                sample_rate,
+                channels: if channels == 0 { 2 } else { channels },
+                duration_ms: units * 1000 / ts,
+                bytes: bytes_sum,
+            });
+        }
+    }
+    (duration_us, width, height, tracks)
+}
+
+fn probe_clip_meta(bytes: &[u8]) -> ClipMetaLite {
+    let (d, w, h, t) = probe_clip(bytes);
+    ClipMetaLite {
+        duration_us: d,
+        width: w,
+        height: h,
+        audio_tracks: t.len() as u32,
+    }
+}
+// ---------------------------------------------------------------------------
 // Runtime
 // ---------------------------------------------------------------------------
 
@@ -511,6 +589,8 @@ struct Runtime {
     evt_tx: Sender<IpcEvent>,
     hotkey_status: Vec<HotkeyStatus>,
     bg_tx: Sender<BgMsg>,
+    /// Clip metadata cache: id -> (modified_ms, parsed metadata).
+    clip_cache: std::collections::HashMap<String, (u128, ClipMetaLite)>,
     // stats
     started_at: Instant,
     last_stats: Instant,
@@ -609,15 +689,34 @@ impl Runtime {
     }
     fn refresh_snapshot(&mut self) -> DaemonStats {
         let files = quota::scan_clips(&self.clips_dir, &self.cfg.pinned_clips);
-        let clips: Vec<ClipSummary> = files
-            .iter()
-            .map(|f| ClipSummary {
+        let mut cache = std::mem::take(&mut self.clip_cache);
+        let mut clips: Vec<ClipSummary> = Vec::with_capacity(files.len());
+        for f in &files {
+            let meta = match cache.get(&f.id) {
+                Some((m, meta)) if *m == f.modified_ms => *meta,
+                _ => {
+                    let meta = std::fs::read(&f.path)
+                        .map(|bytes| probe_clip_meta(&bytes))
+                        .unwrap_or_default();
+                    cache.insert(f.id.clone(), (f.modified_ms, meta));
+                    meta
+                }
+            };
+            clips.push(ClipSummary {
                 id: f.id.clone(),
                 path: f.path.to_string_lossy().to_string(),
                 size_bytes: f.bytes,
                 pinned: f.pinned,
-            })
-            .collect();
+                bookmarked: self.cfg.bookmarked_clips.iter().any(|b| b == &f.id),
+                duration_us: meta.duration_us,
+                created_unix_ms: f.modified_ms.min(u64::MAX as u128) as u64,
+                width: meta.width,
+                height: meta.height,
+                audio_tracks: meta.audio_tracks,
+            });
+        }
+        cache.retain(|k, _| files.iter().any(|f| &f.id == k));
+        self.clip_cache = cache;
         let stats = DaemonStats {
             replay_enabled: self.cfg.replay_enabled,
             desktop_capture: self.cfg.desktop_capture,
@@ -829,6 +928,13 @@ impl Runtime {
             file_path: path.to_string_lossy().to_string(),
             size_bytes,
         };
+        if self.bookmarked {
+            // Remember that this clip came from a pending bookmark (Library filter).
+            self.cfg.bookmarked_clips.push(meta.id.clone());
+            self.cfg.bookmarked_clips.sort();
+            self.cfg.bookmarked_clips.dedup();
+            self.persist_cfg();
+        }
         self.emit(IpcEvent::ClipSaved(meta));
         if self.bookmarked {
             self.ring.unpin_all();
@@ -1154,6 +1260,108 @@ impl Runtime {
         }
     }
 
+    /// Typed `ExportClip` payload validation + plan (Phase 5 runs the encode).
+    fn handle_export(
+        &mut self,
+        clip_id: String,
+        trim: Option<TrimRange>,
+        crop: Option<CropRect>,
+        audio: Vec<AudioTrackMix>,
+        target: ExportTarget,
+    ) {
+        let Some(id) = valid_clip_id(&clip_id).map(str::to_string) else {
+            self.emit(IpcEvent::Error {
+                code: "clip_invalid".into(),
+                message: format!("not a clip id: {clip_id}"),
+            });
+            return;
+        };
+        let path = self.clips_dir.join(&id);
+        let bytes = match std::fs::read(&path) {
+            Ok(b) => b,
+            Err(_) => {
+                self.emit(IpcEvent::Error {
+                    code: "clip_not_found".into(),
+                    message: format!("clip not found: {id}"),
+                });
+                return;
+            }
+        };
+        let (dur_us, vw, vh, tracks) = probe_clip(&bytes);
+        let n_tracks = tracks.len();
+        if let Some(t) = trim
+            && (t.start_us < 0 || t.end_us <= t.start_us)
+        {
+            self.emit(IpcEvent::Error {
+                code: "export_invalid".into(),
+                message: "trim range must end after it starts".into(),
+            });
+            return;
+        }
+        if let Some(c) = crop
+            && (c.width == 0
+                || c.height == 0
+                || (vw > 0
+                    && (c.x.saturating_add(c.width) > vw || c.y.saturating_add(c.height) > vh)))
+        {
+            self.emit(IpcEvent::Error {
+                code: "export_invalid".into(),
+                message: "crop rectangle is outside the video frame".into(),
+            });
+            return;
+        }
+        let range_us = trim.map(|t| t.end_us - t.start_us).unwrap_or(dur_us as i64);
+        let secs = (range_us as f64 / 1e6).max(0.1);
+        // Effective audio tracks: muted unless soloed when any solo is set;
+        // a 0% gain track is silent too.
+        let any_solo = audio.iter().any(|a| a.solo && !a.muted && a.gain_pct > 0.0);
+        let mut active_audio = 0u32;
+        for i in 0..n_tracks as u32 {
+            let mix = audio.iter().find(|a| a.index == i);
+            let (muted, solo, gain) = mix
+                .map(|m| (m.muted, m.solo, m.gain_pct.clamp(0.0, 200.0)))
+                .unwrap_or((false, false, 100.0));
+            let audible = !muted && gain > 0.0 && (!any_solo || solo);
+            if audible {
+                active_audio += 1;
+            }
+        }
+        let audio_kbps = active_audio * self.eff_audio_kbps;
+        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let (target_label, target_mb): (String, Option<f64>) = match target {
+            ExportTarget::Discord20 => ("Discord 20 MB".into(), Some(19.0)),
+            ExportTarget::TenMb => ("10 MB".into(), Some(10.0)),
+            ExportTarget::FiftyMb => ("50 MB".into(), Some(50.0)),
+            ExportTarget::HundredMb => ("100 MB".into(), Some(100.0)),
+            ExportTarget::SmartTrim => ("Smart-Trim".into(), Some(19.0)),
+            ExportTarget::Custom { mb } => {
+                let mb = if mb.is_finite() {
+                    mb.clamp(1.0, 4096.0)
+                } else {
+                    19.0
+                };
+                (format!("Custom {mb:.1} MB"), Some(mb))
+            }
+            ExportTarget::Original => ("Original".into(), None),
+        };
+        let total_kbps = match target_mb {
+            Some(mb) => mb * 1024.0 * 1024.0 * 8.0 / secs / 1000.0,
+            None => size_bytes as f64 * 8.0 / secs / 1000.0,
+        };
+        let video_kbps = (total_kbps - audio_kbps as f64).max(300.0).round() as u32;
+        println!(
+            "export plan: {id} target={target_label} trim={secs:.2}s crop={} audio={active_audio}/{n_tracks} tracks -> video {video_kbps} kbps",
+            crop.map(|c| format!("{}x{}@{},{}", c.width, c.height, c.x, c.y))
+                .unwrap_or_else(|| "full".into())
+        );
+        self.emit(IpcEvent::ExportPlanned {
+            clip_id: id,
+            target_label,
+            video_kbps,
+            note: "Export plan accepted â€” the encoder pipeline arrives in Phase 5; no file was written."
+                .into(),
+        });
+    }
     fn handle_ipc(&mut self, cmd: IpcCommand) {
         match cmd {
             IpcCommand::SaveClip => self.save_clip_action(),
@@ -1207,15 +1415,133 @@ impl Runtime {
                 self.persist_cfg();
                 self.reload_hotkeys();
             }
-            IpcCommand::ExportClip { clip_id, .. } => {
-                self.emit(IpcEvent::Error {
-                    code: "export_not_wired".into(),
-                    message: format!(
-                        "ExportClip({clip_id}): export presets arrive with the Phase 4 editor"
-                    ),
-                });
+            IpcCommand::ExportClip {
+                clip_id,
+                trim,
+                crop,
+                audio,
+                target,
+            } => {
+                self.handle_export(clip_id, trim, crop, audio, target);
             }
-            // ---- Settings dashboard (Slice 4b) ---------------------------
+            IpcCommand::ListClips => {
+                let _ = self.refresh_snapshot();
+                let clips = self
+                    .snapshot
+                    .lock()
+                    .map(|g| g.clips.clone())
+                    .unwrap_or_default();
+                self.emit(IpcEvent::Clips(clips));
+            }
+            IpcCommand::PinClip { clip_id, pinned } => {
+                let Some(id) = valid_clip_id(&clip_id).map(str::to_string) else {
+                    self.emit(IpcEvent::Error {
+                        code: "clip_invalid".into(),
+                        message: format!("not a clip id: {clip_id}"),
+                    });
+                    return;
+                };
+                if !self.clips_dir.join(&id).is_file() {
+                    self.emit(IpcEvent::Error {
+                        code: "clip_not_found".into(),
+                        message: format!("clip not found: {id}"),
+                    });
+                    return;
+                }
+                self.cfg.pinned_clips.retain(|c| c != &id);
+                if pinned {
+                    self.cfg.pinned_clips.push(id.clone());
+                    self.cfg.pinned_clips.sort();
+                }
+                self.persist_cfg();
+                self.notify_changed();
+                println!("clip {}: {id}", if pinned { "pinned" } else { "unpinned" });
+            }
+            IpcCommand::DeleteClip { clip_id } => {
+                let Some(id) = valid_clip_id(&clip_id).map(str::to_string) else {
+                    self.emit(IpcEvent::Error {
+                        code: "clip_invalid".into(),
+                        message: format!("not a clip id: {clip_id}"),
+                    });
+                    return;
+                };
+                let path = self.clips_dir.join(&id);
+                if !path.is_file() {
+                    self.emit(IpcEvent::Error {
+                        code: "clip_not_found".into(),
+                        message: format!("clip not found: {id}"),
+                    });
+                    return;
+                }
+                match std::fs::remove_file(&path) {
+                    Ok(()) => {
+                        self.cfg.pinned_clips.retain(|c| c != &id);
+                        self.cfg.bookmarked_clips.retain(|c| c != &id);
+                        self.clip_cache.remove(&id);
+                        self.persist_cfg();
+                        self.notify_changed();
+                        self.emit(IpcEvent::ClipDeleted {
+                            clip_id: id.clone(),
+                        });
+                        println!("clip deleted: {id}");
+                    }
+                    Err(e) => self.emit(IpcEvent::Error {
+                        code: "clip_delete_failed".into(),
+                        message: format!("{id}: {e}"),
+                    }),
+                }
+            }
+            IpcCommand::OpenClipFolder { clip_id } => {
+                let selected = clip_id
+                    .as_deref()
+                    .and_then(valid_clip_id)
+                    .map(|id| self.clips_dir.join(id))
+                    .filter(|p| p.is_file());
+                let ok = match &selected {
+                    Some(p) => open_folder_select(p),
+                    None => open_folder(&self.clips_dir),
+                };
+                println!(
+                    "open clips folder ({}) -> {ok}",
+                    selected
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_else(|| "folder".into())
+                );
+            }
+            IpcCommand::GetClipTracks { clip_id } => {
+                let Some(id) = valid_clip_id(&clip_id).map(str::to_string) else {
+                    self.emit(IpcEvent::Error {
+                        code: "clip_invalid".into(),
+                        message: format!("not a clip id: {clip_id}"),
+                    });
+                    return;
+                };
+                let path = self.clips_dir.join(&id);
+                let bytes = match std::fs::read(&path) {
+                    Ok(b) => b,
+                    Err(_) => {
+                        self.emit(IpcEvent::Error {
+                            code: "clip_not_found".into(),
+                            message: format!("clip not found: {id}"),
+                        });
+                        return;
+                    }
+                };
+                let (duration_us, width, height, tracks) = probe_clip(&bytes);
+                println!(
+                    "clip probe: {id} {width}x{height} {:.2}s {} audio track(s)",
+                    duration_us as f64 / 1e6,
+                    tracks.len()
+                );
+                self.emit(IpcEvent::ClipTracks {
+                    clip_id: id,
+                    duration_us,
+                    width,
+                    height,
+                    tracks,
+                });
+            } // ---- Settings dashboard (Slice 4b) ---------------------------
             IpcCommand::SetMonitor { monitor } => {
                 self.cfg.monitor = monitor.min(15) as usize;
                 self.persist_cfg();
@@ -1658,6 +1984,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         evt_tx,
         hotkey_status,
         bg_tx,
+        clip_cache: std::collections::HashMap::new(),
         started_at: Instant::now(),
         last_stats: Instant::now(),
         stats_ticks: 0,
@@ -1758,4 +2085,31 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
     let _ = std::fs::remove_dir_all(&rt.segtmp);
     println!("=== leapa-daemon stopped ===");
     Ok(())
+}
+
+#[cfg(test)]
+mod clip_library_tests {
+    use super::*;
+
+    #[test]
+    fn clip_ids_reject_path_traversal_and_non_mp4() {
+        assert_eq!(
+            valid_clip_id("leapa_replay_1.mp4"),
+            Some("leapa_replay_1.mp4")
+        );
+        assert_eq!(valid_clip_id("../evil.mp4"), None);
+        assert_eq!(valid_clip_id("sub/dir.mp4"), None);
+        assert_eq!(valid_clip_id("C:evil.mp4"), None);
+        assert_eq!(valid_clip_id("clip.txt"), None);
+        assert_eq!(valid_clip_id(""), None);
+    }
+
+    #[test]
+    fn probe_clip_never_panics_on_garbage() {
+        let (d, w, h, tracks) = probe_clip(b"not an mp4 at all");
+        assert_eq!((d, w, h), (0, 0, 0));
+        assert!(tracks.is_empty());
+        let meta = probe_clip_meta(&[]);
+        assert_eq!(meta.audio_tracks, 0);
+    }
 }
