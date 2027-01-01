@@ -218,6 +218,7 @@ mod tests {
             clips_bytes: 0,
             webview2_children: 0,
             encoder: "test".into(),
+            audio_tracks: vec!["MICROPHONE gain 100%".into()],
         };
         let snapshot = Arc::new(Mutex::new(DaemonSnapshot {
             stats,

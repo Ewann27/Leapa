@@ -1,6 +1,8 @@
 # Standalone Tauri v2 shell — deliberately its OWN workspace so the core Rust
 # engine (`cargo check` at repo root) never pulls Tauri / WebView2.
-# Build with: `cargo tauri dev` / `cargo tauri build` (requires Node + WebView2).
+# Build: `npm --prefix ui run build` then `cargo build` here (requires Node +
+# WebView2 Runtime; carry CARGO_HOME=D:\cargo). Icons: `cargo run -p
+# overlay-win32 --example brand_icons -- src-tauri/icons`.
 [workspace]
 
 [package]
@@ -8,7 +10,7 @@ name = "leapa-shell"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.88"
-description = "Tauri shell exposing typed IPC to the Leapa engine."
+description = "Tauri shell: desktop UI bridged to leapa-daemon over the named pipe."
 publish = false
 
 [lib]
@@ -19,11 +21,9 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
-tauri = { version = "2", features = ["tray-icon"] }
-tauri-plugin-global-shortcut = "2"
-tauri-plugin-store = "2"
-tauri-plugin-window-state = { version = "2", features = [] }
+tauri = { version = "2", features = ["custom-protocol"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 core-types = { path = "../crates/core-types" }
 app-daemon = { path = "../crates/app-daemon" }
-tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
+windows = { version = "0.101", features = ["Win32_Foundation", "Win32_System_Pipes", "Win32_System_IO"] }

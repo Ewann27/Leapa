@@ -171,6 +171,7 @@ version = "0.1.0"
 dependencies = [
  "core-types",
  "os-win",
+ "png",
  "serde",
  "serde_json",
  "thiserror",

@@ -11,8 +11,11 @@ cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo deny check
 cargo machete               # unused deps
-# Full app (standalone shell, needs Node + WebView2):
-cd src-tauri && cargo tauri dev
+# Full app (standalone shell, needs Node + WebView2; cargo-tauri CLI not installed):
+cd ui && npm install && npm run build      # npm cache on D: (`npm config set cache D:\npm-cache`)
+cd ../src-tauri && cargo build             # CARGO_HOME=D:\cargo; target stays in src-tauri\target
+# Icons for src-tauri/icons come from the brand renderer:
+cargo run -p overlay-win32 --example brand_icons -- src-tauri/icons
 ```
 
 ## Non-negotiable invariants (anti-cheat safety)
@@ -46,7 +49,9 @@ re-enable them.
   are pinned in `[workspace.dependencies]` and wired **per crate per slice**.
 - `ffmpeg-sidecar` runs ONLY on explicit user export/trim/crop/compress — never in the
   live capture loop.
-- The Tauri editor window must be **destroyed on close** (`destroyOnClose`), never hidden.
+- The Tauri editor window must be **destroyed on close**, never hidden. (Tauri v2 has no
+  `destroyOnClose` config key — closing destroys the window by default, and
+  `src-tauri/src/lib.rs` exits the shell on `WindowEvent::Destroyed`.)
 - On Windows 10 build 19045 default to **DXGI** (WGC capture border cannot be hidden there).
 
 ## CRITICAL encoder invariant — do NOT remove
@@ -339,6 +344,68 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   releasing the bookmark; Ctrl+Alt+M muted/unmuted; Ctrl+Alt+Q opened the panel and
   clicks changed replay/mic/duration(120 s)/buffer(Disk), persisted to config.json;
   Ctrl+Alt+R paused replay; every stats line showed `webview2_children=0`.
+
+## CRITICAL Tauri shell / UI invariants (Slice 4a, verified on AMD RX 9060 XT / Win10 19045)
+
+- `src-tauri` (`leapa-shell`, own workspace) is the desktop UI shell: only `tauri` (feature
+  **`custom-protocol`**, required so `ui/dist` is embedded and the window does not load the
+  Vite dev URL), `serde`, `serde_json`, `core-types`, `app-daemon`, `windows` (101;
+  `Win32_System_Pipes`/`Win32_System_IO`). No Tauri tray icon: `leapa-daemon` owns the
+  single tray; no global-shortcut/store/window-state plugins (daemon owns hotkeys/config).
+- `src-tauri/src/bridge.rs` keeps one persistent client connection to
+  `\\.\pipe\leapa-daemon`, caches `Snapshot`/`Stats`/`ClipSaved` into `DaemonState`, and
+  forwards every `IpcEvent` to the webview on Tauri event `leapa://event`. Commands:
+  `daemon_state` (polled every 1.5 s for link state) and `dispatch(cmd: IpcCommand)`.
+  Reconnects every 700 ms while the daemon is offline.
+- **Windows pipe gotcha (cost an hour):** on the client handle, a blocking synchronous
+  `ReadFile` left pending on a thread serializes `WriteFile` on the *same file object*, so
+  `dispatch` deadlocked. The reader must poll `PeekNamedPipe` and call `ReadFile` only
+  when `avail > 0` (15 ms poll). Also do NOT call `File::flush()` on the pipe after a
+  write — it maps to `FlushFileBuffers`, which blocks until the daemon drains the pipe;
+  `WriteFile` alone already queues the line. The server side (`app_daemon::ipc`) is
+  unchanged and stays single-threaded non-blocking (`PeekNamedPipe` + 25 ms poll).
+- Destroy-on-close verified live: 1 `msedgewebview2.exe` child while the window is open,
+  `WM_CLOSE` → shell process exits and 0 WebView2 children remain. Tauri 2 only accepts a
+  RELATIVE window `dataDirectory` (resolved under local app data; absolute paths are
+  ignored with a warning), so the WebView2 profile lands in
+  `%LOCALAPPDATA%\app.leapa.desktop\EBWebView` (~6 MB — small, fine on C:; never put npm
+  cache or Cargo artifacts there). CSP: `default-src 'self'; style-src 'self'
+  'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:`.
+- `tauri.conf.json` window: label `main`, 1200×800 (min 980×640), visible, centered,
+  `backgroundColor` `#09090B`. Icons in `src-tauri/icons/` are generated from the brand
+  renderer (`brand_icons` example: 32/128/256 PNG + ICO with PNG entries); bundle icon list
+  is `32x32.png`, `128x128.png`, `icon.ico`.
+- UI (`ui/`, React 19 + TS + Tailwind + Vite): fonts `@fontsource/inter` (400/500/600) and
+  `@fontsource/sora` (600) imported in `main.tsx`; `lucide-react` icons (stroke 1.8).
+  Tailwind colors map to CSS variables in `src/styles.css`; all four brand themes are
+  defined there as `[data-theme="…"]` blocks (`lib/theme.ts` lists ids + swatches,
+  `applyTheme()` sets `document.documentElement.dataset.theme`; default `obsidian-violet`).
+  Voice is calm and factual ("Clip saved · 00:12", "Bookmark added", "Daemon offline").
+- Shell layout: 240 px sidebar (`bg-surface`) with violet brand tile (#8B5CF6 + white mark
+  SVG viewBox 0 0 64 64: arc `M50 42C50 8 14 8 14 40`, arrow `M5 33L14 42L23 33`, dot
+  (50,53) r5.5), nav Home active / Settings · Library · Editor as "Soon", bottom link
+  status dot (`bg-success` connected / `bg-warning` offline) + pipe label. Home view
+  (`views/HomeView.tsx`): 48 px header row (main has `pt-7` = 28 px top padding) with
+  Bookmark (w-132) and Save clip (w-128, primary) buttons right-aligned → Save clip center
+  sits at client (W−96, 52) (used by the live click probe); buffer card with bar; metric
+  cards (GPU encoder + hardware/software dot, FPS, active audio tracks chips,
+  WebView2 children); recent clips list; pending states (spinner + "Saving…" cleared by
+  `ClipSaved` or 8 s fallback); toast bottom-right (`toast-in`, 180 ms ease-out, auto-hide
+  2.8 s); offline callout card. Buttons use `.btn` press scale 0.97 and `--ease-out` motion
+  tokens; reduced-motion honored.
+- `DaemonStats` gained `audio_tracks: Vec<String>` (labels of spawned tracks, e.g.
+  `MICROPHONE gain 100%`) — mirrored in `ui/src/ipc.ts`. TS `IpcCommand` unit variants are
+  bare strings (`"SaveClip"`, `"StopBuffer"`); data variants are `{ Variant: { … } }`.
+- Live verification (D:\leapa-test\ui4a-probe.ps1, shots in `overlay-shot\ui4a_*.png`):
+  window class `Tauri Window`; pixel scan of the 1200×800 client shows amber present and
+  emerald≈0 while offline, amber 0 / emerald 156 after `leapa-daemon` starts; a real mouse
+  click on Save clip saved `leapa_replay_*.mp4` (8.33 s, 5 segments, 2 audio tracks) and
+  raised the toast (toast-region emerald pixels > 0). Debug builds must be foreground
+  (topmost) for DXGI captures — another window on top yields a static wrong frame.
+  `src-tauri` unit test `bridge_connects_caches_snapshot_and_dispatches_commands` covers
+  snapshot cache, command round-trip and `ClipSaved` merge over a test pipe.
+- `cargo fmt --all --check` and `cargo clippy --all-targets -- -D warnings` must also stay
+  green inside `src-tauri` (run there separately).
 
 ## Slice workflow
 

@@ -256,6 +256,8 @@ pub struct DaemonStats {
     pub clips_bytes: u64,
     pub webview2_children: u32,
     pub encoder: String,
+    /// Labels of the active audio capture tracks (apps + microphone).
+    pub audio_tracks: Vec<String>,
 }
 
 /// One saved clip as listed in the UI.

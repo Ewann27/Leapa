@@ -406,6 +406,7 @@ struct Runtime {
     // audio
     tracks: Vec<TrackRuntime>,
     n_tracks: usize,
+    audio_labels: Vec<String>,
     eff_audio_kbps: u32,
     audio_fed: Vec<u64>,
     mic_muted: Arc<AtomicBool>,
@@ -506,6 +507,7 @@ impl Runtime {
             clips_bytes: clips.iter().map(|c| c.size_bytes).sum(),
             webview2_children: webview2_children_of_self(),
             encoder: self.encoder_label.clone(),
+            audio_tracks: self.audio_labels.clone(),
         };
         let settings = serde_json::to_value(&self.cfg).unwrap_or(serde_json::Value::Null);
         if let Ok(mut guard) = self.snapshot.lock() {
@@ -1228,6 +1230,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         gain_pct: cfg.mic_gain_pct,
     });
     let mut tracks: Vec<TrackRuntime> = Vec::new();
+    let mut audio_labels: Vec<String> = Vec::new();
     for spec in &specs {
         let muted = match spec {
             TrackSpec::Mic { .. } => Some(mic_muted.clone()),
@@ -1240,6 +1243,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
                     tracks.len(),
                     spec.describe()
                 );
+                audio_labels.push(spec.describe());
                 tracks.push(rt);
             }
             Err(e) => println!(
@@ -1293,6 +1297,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
             clips_bytes: 0,
             webview2_children: 0,
             encoder: encoder_label.clone(),
+            audio_tracks: Vec::new(),
         },
         clips: Vec::new(),
         settings: serde_json::to_value(&cfg)?,
@@ -1320,6 +1325,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         monitors,
         tracks,
         n_tracks,
+        audio_labels,
         eff_audio_kbps,
         audio_fed,
         mic_muted,

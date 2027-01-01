@@ -1,25 +1,54 @@
-//! Tauri shell: registers plugins, exposes typed IPC commands into the engine,
-//! and forwards `IpcEvent`s to the UI. The editor window is destroyed on close
-//! (not hidden) to keep the idle footprint small — see `tauri.conf.json` and the
-//! window-state plugin filter that excludes overlays.
+//! Tauri shell (Slice 4a): registers the named-pipe bridge to `leapa-daemon`,
+//! exposes typed IPC commands to the React UI, and forwards every daemon
+//! `IpcEvent` to the webview on `leapa://event`.
+//!
+//! Destroy-on-close: closing the editor window destroys it (never hides it to
+//! a tray) and exits the shell process, so zero WebView2 processes remain; the
+//! daemon tray stays the single resident process while recording.
 
-use core_types::{IpcCommand, IpcEvent};
+mod bridge;
 
-/// Forward a typed command into the engine and return the resulting event.
-/// Slice: dispatch into a shared `app_daemon::Daemon` behind a `tauri::State`.
+use std::sync::Arc;
+
+use bridge::{Bridge, DaemonState, EVENT_NAME};
+use core_types::IpcCommand;
+use tauri::{Emitter, Manager, State};
+
+/// Latest link + daemon state for the UI (polled for connection changes).
 #[tauri::command]
-fn dispatch(cmd: IpcCommand) -> Result<Option<IpcEvent>, String> {
-    // Scaffold: no live pipeline yet.
-    let _ = cmd;
-    Ok(None)
+fn daemon_state(bridge: State<'_, Arc<Bridge>>) -> DaemonState {
+    bridge.state()
+}
+
+/// Forward a typed command into the running daemon over the named pipe.
+#[tauri::command]
+fn dispatch(cmd: IpcCommand, bridge: State<'_, Arc<Bridge>>) -> Result<(), String> {
+    bridge.dispatch(&cmd)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
-        .plugin(tauri_plugin_global_shortcut::Builder::new().build())
-        .plugin(tauri_plugin_store::Builder::default().build())
-        .invoke_handler(tauri::generate_handler![dispatch])
+        .setup(|app| {
+            let bridge = Bridge::new(app_daemon::ipc::PIPE_NAME);
+            let handle = app.handle().clone();
+            bridge::spawn_reader(bridge.clone(), move |evt| {
+                if let Err(e) = handle.emit(EVENT_NAME, &evt) {
+                    eprintln!("shell: emit {EVENT_NAME} failed: {e}");
+                }
+            });
+            app.manage(bridge);
+            if let Some(win) = app.get_webview_window("main") {
+                let _ = win.show();
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let tauri::WindowEvent::Destroyed = event {
+                window.app_handle().exit(0);
+            }
+        })
+        .invoke_handler(tauri::generate_handler![daemon_state, dispatch])
         .run(tauri::generate_context!())
         .expect("error while running Leapa");
 }

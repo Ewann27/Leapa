@@ -16,18 +16,16 @@
         "title": "Leapa",
         "width": 1200,
         "height": 800,
+        "minWidth": 980,
+        "minHeight": 640,
         "resizable": true,
-        "visible": false,
-        "destroyOnClose": true
+        "visible": true,
+        "center": true,
+        "backgroundColor": "#09090B"
       }
     ],
     "security": {
-      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'"
-    },
-    "trayIcon": {
-      "id": "leapa-tray",
-      "iconPath": "icons/icon.png",
-      "iconAsTemplate": false
+      "csp": "default-src 'self'; style-src 'self' 'unsafe-inline'; font-src 'self' data:; img-src 'self' data: blob:"
     }
   },
   "bundle": {

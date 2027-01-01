@@ -28,3 +28,4 @@ windows = { workspace = true, features = [
 
 [dev-dependencies]
 os-win = { workspace = true }
+png = "0.17"
