@@ -11,13 +11,26 @@ mod bridge;
 use std::sync::Arc;
 
 use bridge::{Bridge, DaemonState, EVENT_NAME};
-use core_types::IpcCommand;
+use core_types::{EncoderCapsDto, IpcCommand};
 use tauri::{Emitter, Manager, State};
 
 /// Latest link + daemon state for the UI (polled for connection changes).
 #[tauri::command]
 fn daemon_state(bridge: State<'_, Arc<Bridge>>) -> DaemonState {
     bridge.state()
+}
+
+/// Hardware video-encoder capabilities for the Settings codec selector
+/// (H.264 / HEVC / AV1 as advertised by the GPU via `MFTEnumEx`).
+#[tauri::command]
+fn encoder_caps() -> EncoderCapsDto {
+    let caps = encoder_mft::detect_encoder_caps();
+    EncoderCapsDto {
+        h264: caps.h264,
+        hevc: caps.hevc,
+        av1: caps.av1,
+        any_hardware: caps.any_hardware,
+    }
 }
 
 /// Forward a typed command into the running daemon over the named pipe.
@@ -48,7 +61,11 @@ pub fn run() {
                 window.app_handle().exit(0);
             }
         })
-        .invoke_handler(tauri::generate_handler![daemon_state, dispatch])
+        .invoke_handler(tauri::generate_handler![
+            daemon_state,
+            dispatch,
+            encoder_caps
+        ])
         .run(tauri::generate_context!())
         .expect("error while running Leapa");
 }

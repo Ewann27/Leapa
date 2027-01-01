@@ -9,6 +9,7 @@
 
 pub mod chime;
 pub mod config;
+pub mod devices;
 pub mod engine;
 pub mod ipc;
 pub mod quota;

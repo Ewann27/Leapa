@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use core_types::{ClipSummary, DaemonSnapshot, DaemonStats, IpcCommand, IpcEvent};
+use core_types::{ClipSummary, DaemonSnapshot, DaemonStats, HotkeyStatus, IpcCommand, IpcEvent};
 use serde::Serialize;
 use windows::Win32::Foundation::HANDLE;
 use windows::Win32::System::Pipes::PeekNamedPipe;
@@ -30,6 +30,7 @@ pub struct DaemonState {
     pub stats: Option<DaemonStats>,
     pub clips: Vec<ClipSummary>,
     pub settings: Option<serde_json::Value>,
+    pub hotkey_status: Vec<HotkeyStatus>,
     pub updated_at_ms: u64,
 }
 
@@ -123,10 +124,12 @@ impl Bridge {
                     stats,
                     clips,
                     settings,
+                    hotkey_status,
                 } = &**snap;
                 st.stats = Some(stats.clone());
                 st.clips = clips.clone();
                 st.settings = Some(settings.clone());
+                st.hotkey_status = hotkey_status.clone();
             }
             IpcEvent::Stats(stats) => st.stats = Some(stats.clone()),
             IpcEvent::ClipSaved(meta) => {
@@ -278,6 +281,12 @@ mod tests {
             stats,
             clips: Vec::new(),
             settings: serde_json::json!({ "replay_duration_secs": 12 }),
+            hotkey_status: vec![core_types::HotkeyStatus {
+                action: core_types::HotkeyAction::SaveClip,
+                combo: "ctrl+alt+s".into(),
+                ok: true,
+                detail: String::new(),
+            }],
         };
         let shared = Arc::new(Mutex::new(snapshot));
         let _server = app_daemon::ipc::spawn_pipe_server(&pipe, shared, cmd_tx, evt_rx);
@@ -300,6 +309,8 @@ mod tests {
         assert_eq!(st.stats.as_ref().unwrap().encoder, "AMF (H264)");
         assert_eq!(st.stats.as_ref().unwrap().audio_tracks.len(), 1);
         assert_eq!(st.settings.as_ref().unwrap()["replay_duration_secs"], 12);
+        assert_eq!(st.hotkey_status.len(), 1);
+        assert!(st.hotkey_status[0].ok);
 
         // UI -> daemon command round-trip.
         bridge.dispatch(&IpcCommand::SaveClip).expect("dispatch");

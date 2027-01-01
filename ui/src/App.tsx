@@ -1,17 +1,28 @@
+import { useEffect, useState } from "react";
 import { Clapperboard, Film, House, Scissors, Settings } from "lucide-react";
 import { BrandTile } from "./components/BrandMark";
 import { useDaemon } from "./lib/useDaemon";
+import { applyTheme, type ThemeId } from "./lib/theme";
 import { HomeView } from "./views/HomeView";
+import { SettingsView } from "./views/SettingsView";
 
-const NAV = [
-  { id: "home", label: "Home", icon: House, ready: true },
-  { id: "settings", label: "Settings", icon: Settings, ready: false },
-  { id: "library", label: "Library", icon: Film, ready: false },
-  { id: "editor", label: "Editor", icon: Scissors, ready: false },
-] as const;
+type ViewId = "home" | "settings";
+
+const NAV: { id: string; view?: ViewId; label: string; icon: typeof House }[] = [
+  { id: "home", view: "home", label: "Home", icon: House },
+  { id: "settings", view: "settings", label: "Settings", icon: Settings },
+  { id: "library", label: "Library", icon: Film },
+  { id: "editor", label: "Editor", icon: Scissors },
+];
 
 export default function App() {
-  const { link, stats, clips, lastEvent } = useDaemon();
+  const { link, stats, clips, settings, hotkeyStatus, lastEvent } = useDaemon();
+  const [view, setView] = useState<ViewId>("home");
+
+  // The daemon persists the theme id in config.json; follow it on attach/change.
+  useEffect(() => {
+    if (settings?.theme_id) applyTheme(settings.theme_id as ThemeId);
+  }, [settings?.theme_id]);
 
   return (
     <div className="flex h-full w-full overflow-hidden bg-canvas text-ink">
@@ -24,13 +35,18 @@ export default function App() {
         <nav className="mt-8 flex flex-col gap-1" aria-label="Main">
           {NAV.map((item) => {
             const Icon = item.icon;
-            if (item.id === "home") {
+            if (item.view) {
+              const active = view === item.view;
               return (
                 <button
                   key={item.id}
                   type="button"
-                  aria-current="page"
-                  className="flex h-10 items-center gap-2.5 rounded-[10px] bg-panel px-3 text-[13.5px] font-medium text-ink"
+                  aria-current={active ? "page" : undefined}
+                  onClick={() => setView(item.view!)}
+                  className={
+                    "flex h-10 items-center gap-2.5 rounded-[10px] px-3 text-[13.5px] font-medium transition-[transform,background-color,color] duration-150 ease-out active:scale-[0.97] " +
+                    (active ? "bg-panel text-ink" : "text-muted hover:text-ink")
+                  }
                 >
                   <Icon size={17} strokeWidth={1.8} />
                   {item.label}
@@ -42,7 +58,7 @@ export default function App() {
                 key={item.id}
                 aria-disabled="true"
                 className="flex h-10 items-center gap-2.5 rounded-[10px] px-3 text-[13.5px] text-muted"
-                title="Arrives in a later slice"
+                title="Arrives in the next slice"
               >
                 <Icon size={17} strokeWidth={1.8} />
                 <span className="flex-1 text-left">{item.label}</span>
@@ -79,7 +95,17 @@ export default function App() {
       </aside>
 
       <main className="flex min-w-0 flex-1 flex-col pt-7">
-        <HomeView link={link} stats={stats} clips={clips} lastEvent={lastEvent} />
+        {view === "home" ? (
+          <HomeView link={link} stats={stats} clips={clips} lastEvent={lastEvent} />
+        ) : (
+          <SettingsView
+            link={link}
+            stats={stats}
+            settings={settings}
+            hotkeyStatus={hotkeyStatus}
+            lastEvent={lastEvent}
+          />
+        )}
       </main>
     </div>
   );

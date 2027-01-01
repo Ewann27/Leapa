@@ -7,19 +7,49 @@ export type MonitorId = number;
 
 export type BufferMode = "Ram" | "Disk" | "Hybrid";
 
+export type VideoCodec = "H264" | "Hevc" | "Av1";
+
+export type FolderKind = "Clips" | "Temp";
+
+export type HotkeyAction =
+  | "SaveClip"
+  | "DropBookmark"
+  | "ToggleRecording"
+  | "ToggleMic"
+  | "QuickPanel"
+  | "ToggleOverlay";
+
 export type IpcCommand =
   | "SaveClip"
   | "StopBuffer"
+  | "ListAudioSessions"
+  | "ListOutputDevices"
+  | "PickToastPosition"
   | { StartBuffer: { monitor: MonitorId; mode: BufferMode } }
   | { SaveBookmark: { seconds_before: number; seconds_after: number } }
   | { ExportClip: { clip_id: string; preset: "Original" | "DiscordCompress" | "Trimmed" } }
-  | { SetHotkey: { action: string; combo: string } }
+  | { SetHotkey: { action: HotkeyAction; combo: string } }
   | { SetReplayEnabled: { enabled: boolean } }
   | { SetDesktopCapture: { enabled: boolean } }
   | { SetGameCapture: { enabled: boolean } }
   | { SetMicMuted: { muted: boolean } }
   | { SetReplayDuration: { seconds: number } }
-  | { SetBufferMode: { mode: BufferMode } };
+  | { SetBufferMode: { mode: BufferMode } }
+  | { SetMonitor: { monitor: number } }
+  | { SetResolution: { width: number; height: number } }
+  | { SetFps: { fps: number } }
+  | { SetBitrate: { kbps: number } }
+  | { SetCodec: { codec: VideoCodec } }
+  | { SetCaptureCursor: { enabled: boolean } }
+  | { SetRamCap: { mb: number } }
+  | { SetQuotaGb: { gb: number } }
+  | { PickFolder: { kind: FolderKind } }
+  | { SetMicGain: { pct: number } }
+  | { SetOutputDevice: { id: string } }
+  | { SetAudioBitrate: { kbps: number } }
+  | { SetIncludeOtherApps: { enabled: boolean } }
+  | { SetChimeOnSave: { enabled: boolean } }
+  | { SetTheme: { theme_id: string } };
 
 export type DaemonStats = {
   replay_enabled: boolean;
@@ -46,10 +76,88 @@ export type ClipSummary = {
   pinned: boolean;
 };
 
+export type HotkeyStatus = {
+  action: HotkeyAction;
+  combo: string;
+  ok: boolean;
+  detail: string;
+};
+
+export type AudioSessionInfo = {
+  name: string;
+  process_name: string;
+  pid: number;
+  root_pid: number;
+  is_system_sounds: boolean;
+};
+
+export type OutputDeviceInfo = {
+  id: string;
+  name: string;
+  is_default: boolean;
+};
+
+export type EncoderCapsDto = {
+  h264: boolean;
+  hevc: boolean;
+  av1: boolean;
+  any_hardware: boolean;
+};
+
+export type Hotkeys = {
+  save_clip: string;
+  bookmark: string;
+  toggle_replay: string;
+  toggle_mic: string;
+  quick_panel: string;
+};
+
+export type ToastPlacement = {
+  anchor: string;
+  x: number;
+  y: number;
+  monitor: number;
+};
+
+export type MonitorInfoDto = { index: number; label: string };
+
+/** Mirrors `app_daemon::config::Config` (config.json) + injected monitor labels. */
+export type DaemonSettings = {
+  version: number;
+  replay_duration_secs: number;
+  replay_enabled: boolean;
+  desktop_capture: boolean;
+  game_capture: boolean;
+  monitor: number;
+  resolution: [number, number] | null;
+  fps: number;
+  bitrate_kbps: number;
+  codec: VideoCodec;
+  gop_seconds: number;
+  buffer_mode: BufferMode;
+  ram_cap_mb: number;
+  clips_dir: string;
+  temp_dir: string;
+  quota_gb: number;
+  mic_on: boolean;
+  mic_gain_pct: number;
+  audio_bitrate_kbps: number;
+  hotkeys: Hotkeys;
+  toast_placement: ToastPlacement;
+  theme_id: string;
+  pinned_clips: string[];
+  chime_on_save: boolean;
+  capture_cursor: boolean;
+  output_device_id: string;
+  include_other_apps: boolean;
+  monitors?: MonitorInfoDto[];
+};
+
 export type DaemonSnapshot = {
   stats: DaemonStats;
   clips: ClipSummary[];
-  settings: unknown;
+  settings: DaemonSettings;
+  hotkey_status: HotkeyStatus[];
 };
 
 export type ClipMetadata = {
@@ -67,6 +175,10 @@ export type IpcEvent =
   | { GameDetected: { exe: string; title: string } }
   | { EncoderFallback: { from: string; to: string; reason: string } }
   | { Error: { code: string; message: string } }
+  | { AudioSessions: AudioSessionInfo[] }
+  | { OutputDevices: OutputDeviceInfo[] }
+  | { FolderPicked: { kind: FolderKind; path: string | null } }
+  | { ToastPlacementPicked: { confirmed: boolean; anchor: string } }
   | { Stats: DaemonStats }
   | { Snapshot: DaemonSnapshot };
 
@@ -77,11 +189,13 @@ export type DaemonStateDto = {
   last_error: string | null;
   stats: DaemonStats | null;
   clips: ClipSummary[];
-  settings: unknown;
+  settings: DaemonSettings | null;
+  hotkey_status: HotkeyStatus[];
   updated_at_ms: number;
 };
 
 export const DAEMON_EVENT = "leapa://event";
+export const AAC_BITRATES = [96, 128, 160, 192] as const;
 
 function hasTauri(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
@@ -102,6 +216,13 @@ export async function fetchDaemonState(): Promise<DaemonStateDto | null> {
   if (!hasTauri()) return null;
   const { invoke } = await import("@tauri-apps/api/core");
   return invoke<DaemonStateDto>("daemon_state");
+}
+
+/** Hardware encoder capabilities (H.264 / HEVC / AV1) for the codec selector. */
+export async function fetchEncoderCaps(): Promise<EncoderCapsDto | null> {
+  if (!hasTauri()) return null;
+  const { invoke } = await import("@tauri-apps/api/core");
+  return invoke<EncoderCapsDto>("encoder_caps");
 }
 
 /** Subscribe to every daemon `IpcEvent` forwarded by the shell. */

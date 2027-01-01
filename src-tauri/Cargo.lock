@@ -1758,6 +1758,7 @@ version = "0.1.0"
 dependencies = [
  "app-daemon",
  "core-types",
+ "encoder-mft",
  "serde",
  "serde_json",
  "tauri",

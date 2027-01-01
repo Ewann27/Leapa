@@ -3,7 +3,9 @@ import {
   fetchDaemonState,
   listenDaemonEvents,
   type ClipSummary,
+  type DaemonSettings,
   type DaemonStats,
+  type HotkeyStatus,
   type IpcEvent,
 } from "../ipc";
 
@@ -21,6 +23,8 @@ export function useDaemon() {
   const [link, setLink] = useState<DaemonLink>({ connected: false, lastError: null });
   const [stats, setStats] = useState<DaemonStats | null>(null);
   const [clips, setClips] = useState<ClipSummary[]>([]);
+  const [settings, setSettings] = useState<DaemonSettings | null>(null);
+  const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatus[]>([]);
   const [lastEvent, setLastEvent] = useState<{ evt: IpcEvent; seq: number } | null>(null);
   const seqRef = useRef(0);
 
@@ -34,6 +38,8 @@ export function useDaemon() {
       setLink({ connected: s.connected, lastError: s.last_error });
       if (s.stats) setStats(s.stats);
       setClips(s.clips);
+      if (s.settings) setSettings(s.settings);
+      setHotkeyStatus(s.hotkey_status ?? []);
     };
     void refresh();
 
@@ -44,6 +50,8 @@ export function useDaemon() {
       if ("Snapshot" in evt) {
         setStats(evt.Snapshot.stats);
         setClips(evt.Snapshot.clips);
+        setSettings(evt.Snapshot.settings);
+        setHotkeyStatus(evt.Snapshot.hotkey_status ?? []);
         setLink({ connected: true, lastError: null });
       } else if ("Stats" in evt) {
         setStats(evt.Stats);
@@ -66,5 +74,5 @@ export function useDaemon() {
     };
   }, []);
 
-  return { link, stats, clips, lastEvent };
+  return { link, stats, clips, settings, hotkeyStatus, lastEvent };
 }

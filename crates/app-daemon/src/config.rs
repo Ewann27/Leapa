@@ -13,6 +13,38 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const MIN_REPLAY_SECS: u32 = 10;
 pub const MAX_REPLAY_SECS: u32 = 600;
 pub const DEFAULT_THEME_ID: &str = "obsidian-violet";
+/// The four brand themes from assets/brand/Themes.dc.html.
+pub const THEME_IDS: [&str; 4] = [
+    "obsidian-violet",
+    "midnight-slate",
+    "graphite-amber",
+    "minimal-daylight",
+];
+/// Audio bitrates Media Foundation AAC-LC stereo actually accepts.
+pub const AAC_BITRATES: [u32; 4] = [96, 128, 160, 192];
+
+/// Snap a requested AAC bitrate strictly to 96 / 128 / 160 / 192 kbps.
+pub fn snap_aac_bitrate(kbps: u32) -> u32 {
+    nearest_supported_aac_bitrate(kbps).0.clamp(96, 192)
+}
+
+/// Snap to the nearest value in 96/128/160/192 (ties go up).
+fn nearest_supported_aac_bitrate(kbps: u32) -> (u32, bool) {
+    let mut best = AAC_BITRATES[0];
+    let mut best_dist = u32::MAX;
+    for &b in &AAC_BITRATES {
+        let d = b.abs_diff(kbps);
+        if d < best_dist || (d == best_dist && b > best) {
+            best = b;
+            best_dist = d;
+        }
+    }
+    (best, best != kbps)
+}
+
+pub fn is_theme_id(id: &str) -> bool {
+    THEME_IDS.contains(&id)
+}
 
 /// Global hotkey combos (RegisterHotKey syntax, e.g. `ctrl+alt+s`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -76,6 +108,12 @@ pub struct Config {
     pub pinned_clips: Vec<String>,
     /// Optional soft confirmation chime on clip save (Exclusive Fullscreen users).
     pub chime_on_save: bool,
+    /// Composite the mouse cursor into captured frames.
+    pub capture_cursor: bool,
+    /// Preferred output (render) device id; empty = system default.
+    pub output_device_id: String,
+    /// Capture audio from every other app as well (false = mic only).
+    pub include_other_apps: bool,
 }
 
 impl Default for Config {
@@ -105,6 +143,9 @@ impl Default for Config {
             theme_id: DEFAULT_THEME_ID.to_string(),
             pinned_clips: Vec::new(),
             chime_on_save: false,
+            capture_cursor: true,
+            output_device_id: String::new(),
+            include_other_apps: true,
         }
     }
 }
@@ -152,8 +193,16 @@ impl Config {
             self.mic_gain_pct = 100.0;
         }
         self.mic_gain_pct = self.mic_gain_pct.clamp(0.0, 200.0);
-        self.audio_bitrate_kbps = self.audio_bitrate_kbps.clamp(64, 320);
-        if self.theme_id.trim().is_empty() {
+        self.audio_bitrate_kbps = snap_aac_bitrate(self.audio_bitrate_kbps);
+        self.monitor = self.monitor.min(15);
+        self.fps = self.fps.clamp(1, 240);
+        if let Some((w, h)) = self.resolution
+            && (w == 0 || h == 0)
+        {
+            self.resolution = None;
+        }
+        self.theme_id = self.theme_id.trim().to_ascii_lowercase();
+        if !is_theme_id(&self.theme_id) {
             self.theme_id = DEFAULT_THEME_ID.to_string();
         }
         if self.clips_dir.as_os_str().is_empty() {
@@ -234,6 +283,30 @@ mod tests {
         assert_eq!(c.audio_bitrate_kbps, 192);
         let big: Config = serde_json::from_str(r#"{"replay_duration_secs":9999}"#).unwrap();
         assert_eq!(big.sanitized().replay_duration_secs, MAX_REPLAY_SECS);
+    }
+
+    #[test]
+    fn aac_bitrate_snaps_to_mf_values_and_theme_ids_validate() {
+        assert_eq!(snap_aac_bitrate(90), 96);
+        assert_eq!(snap_aac_bitrate(100), 96);
+        assert_eq!(snap_aac_bitrate(144), 160); // tie goes up
+        assert_eq!(snap_aac_bitrate(150), 160);
+        assert_eq!(snap_aac_bitrate(180), 192);
+        assert_eq!(snap_aac_bitrate(256), 192);
+        let c: Config = serde_json::from_str(
+            r#"{"audio_bitrate_kbps":100,"theme_id":"Midnight-Slate","capture_cursor":false}"#,
+        )
+        .unwrap();
+        let c = c.sanitized();
+        assert_eq!(c.audio_bitrate_kbps, 96);
+        assert_eq!(c.theme_id, "midnight-slate");
+        assert!(!c.capture_cursor);
+        let bad: Config = serde_json::from_str(r#"{"theme_id":"neon-pink"}"#).unwrap();
+        assert_eq!(bad.sanitized().theme_id, DEFAULT_THEME_ID);
+        // New Slice 4b fields default safely for old config files.
+        let old: Config = serde_json::from_str(r#"{"replay_duration_secs":30}"#).unwrap();
+        assert!(old.capture_cursor && old.include_other_apps);
+        assert_eq!(old.output_device_id, "");
     }
 
     #[test]

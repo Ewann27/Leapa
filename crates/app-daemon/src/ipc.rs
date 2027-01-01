@@ -224,6 +224,7 @@ mod tests {
             stats,
             clips: vec![],
             settings: serde_json::json!({"theme_id": "obsidian-violet"}),
+            hotkey_status: vec![],
         }));
         let (cmd_tx, cmd_rx) = std::sync::mpsc::channel::<IpcCommand>();
         let (evt_tx, evt_rx) = std::sync::mpsc::channel::<IpcEvent>();

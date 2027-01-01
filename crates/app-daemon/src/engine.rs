@@ -11,7 +11,7 @@
 //! `WDA_EXCLUDEFROMCAPTURE` and spawns zero WebView2 processes.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -22,13 +22,14 @@ use audio_engine::{
 };
 use capture_engine::{AdapterLuidArg, DxgiDuplication, to_nv12};
 use core_types::{
-    AudioConfig, ClipMetadata, ClipSummary, DaemonSnapshot, DaemonStats, EncoderConfig, IpcCommand,
-    IpcEvent, MonitorId, Resolution, TimeRange, VideoCodec,
+    AudioConfig, AudioSessionInfo, ClipMetadata, ClipSummary, DaemonSnapshot, DaemonStats,
+    EncoderConfig, FolderKind, HotkeyAction, HotkeyStatus, IpcCommand, IpcEvent, MonitorId,
+    Resolution, TimeRange, VideoCodec,
 };
 use encoder_mft::{AacTrackWriter, H264SinkWriter, nearest_supported_aac_bitrate};
 use os_win::GpuVendor;
 use overlay_win32::{
-    PanelCommand, PanelState, QuickPanel, ReplayDuration, ToastKind, ToastWindow,
+    PanelCommand, PanelState, PositionPicker, QuickPanel, ReplayDuration, ToastKind, ToastWindow,
     render_brand_icon_rgba,
 };
 use replay_buffer::{BufferConfig, ReplayRing};
@@ -47,7 +48,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::BOOL;
 
 use crate::chime;
-use crate::config::{Config, Hotkeys, MAX_REPLAY_SECS, MIN_REPLAY_SECS};
+use crate::config::{
+    Config, Hotkeys, MAX_REPLAY_SECS, MIN_REPLAY_SECS, is_theme_id, snap_aac_bitrate,
+};
+use crate::devices;
 use crate::ipc;
 use crate::quota;
 use crate::tray::{TrayCommand, TrayIcon, open_folder};
@@ -183,6 +187,7 @@ impl TrackRuntime {
 fn spawn_track(
     spec: &TrackSpec,
     mic_muted: Option<Arc<AtomicBool>>,
+    mic_gain: Option<Arc<AtomicU32>>,
 ) -> Result<TrackRuntime, String> {
     let (ready_tx, ready_rx) = channel::<Result<(), String>>();
     let (blk_tx, blk_rx) = channel::<Vec<f32>>();
@@ -195,8 +200,10 @@ fn spawn_track(
             TrackSpec::Include { pid, .. } => {
                 ProcessLoopback::new(pid, LoopbackMode::IncludeTargetTree).map(TrackSource::Loop)
             }
-            TrackSpec::Mic { gain_pct } => MicCapture::open_default().map(|mut m| {
-                m.set_gain_percent(gain_pct);
+            TrackSpec::Mic { gain_pct: _ } => MicCapture::open_default().map(|mut m| {
+                // Gain is applied per block from the shared atomic so the
+                // Settings slider takes effect live (no restart).
+                m.set_gain_percent(100.0);
                 TrackSource::Mic(m)
             }),
         };
@@ -213,12 +220,20 @@ fn spawn_track(
         while !stop_thread.load(Ordering::SeqCst) {
             match source.read_block_timeout(100) {
                 Ok(Some(block)) => {
-                    let samples = match &mic_muted {
+                    let mut samples = match &mic_muted {
                         Some(flag) if flag.load(Ordering::SeqCst) => {
                             vec![0.0f32; block.samples.len()]
                         }
                         _ => block.samples,
                     };
+                    if let Some(g) = &mic_gain {
+                        let gain = f32::from_bits(g.load(Ordering::Relaxed));
+                        if (gain - 1.0).abs() > 1e-4 {
+                            for s in samples.iter_mut() {
+                                *s = audio_engine::apply_gain(*s, gain);
+                            }
+                        }
+                    }
                     if blk_tx.send(samples).is_err() {
                         break;
                     }
@@ -357,25 +372,63 @@ fn close_video_segment(
     Ok(bytes)
 }
 
-fn register_hotkeys(hk: &Hotkeys) {
-    let entries = [
-        (HK_SAVE_CLIP, hk.save_clip.as_str(), "save clip"),
-        (HK_BOOKMARK, hk.bookmark.as_str(), "bookmark"),
-        (HK_TOGGLE_REPLAY, hk.toggle_replay.as_str(), "toggle replay"),
-        (HK_TOGGLE_MIC, hk.toggle_mic.as_str(), "toggle mic"),
-        (HK_QUICK_PANEL, hk.quick_panel.as_str(), "quick panel"),
+fn register_hotkeys(hk: &Hotkeys) -> Vec<HotkeyStatus> {
+    use HotkeyAction::*;
+    let entries: [(i32, HotkeyAction, &str, &str); 5] = [
+        (HK_SAVE_CLIP, SaveClip, hk.save_clip.as_str(), "save clip"),
+        (HK_BOOKMARK, DropBookmark, hk.bookmark.as_str(), "bookmark"),
+        (
+            HK_TOGGLE_REPLAY,
+            ToggleRecording,
+            hk.toggle_replay.as_str(),
+            "toggle replay",
+        ),
+        (
+            HK_TOGGLE_MIC,
+            ToggleMic,
+            hk.toggle_mic.as_str(),
+            "toggle mic",
+        ),
+        (
+            HK_QUICK_PANEL,
+            QuickPanel,
+            hk.quick_panel.as_str(),
+            "quick panel",
+        ),
     ];
-    for (id, combo, name) in entries {
-        match os_win::register_hotkey(None, id, combo) {
-            Ok(()) => println!("hotkey {name}: '{combo}'"),
-            Err(os_win::HotkeyError::Conflict(_)) => {
-                println!("hotkey {name}: '{combo}' already taken by another app — unavailable")
+    let mut out = Vec::with_capacity(entries.len());
+    for (i, (id, action, combo, name)) in entries.iter().enumerate() {
+        let duplicate = entries
+            .iter()
+            .enumerate()
+            .any(|(j, (_, _, other, _))| j != i && other.eq_ignore_ascii_case(combo));
+        let (ok, detail) = if combo.trim().is_empty() {
+            (false, "no shortcut set".to_string())
+        } else if duplicate {
+            (false, "duplicate of another Leapa hotkey".to_string())
+        } else {
+            match os_win::register_hotkey(None, *id, combo) {
+                Ok(()) => (true, String::new()),
+                Err(os_win::HotkeyError::Conflict(_)) => {
+                    (false, "already taken by another app".to_string())
+                }
+                Err(e) => (false, e.to_string()),
             }
-            Err(e) => println!("hotkey {name}: '{combo}' failed ({e})"),
+        };
+        if ok {
+            println!("hotkey {name}: '{combo}'");
+        } else {
+            println!("hotkey {name}: '{combo}' unavailable ({detail})");
         }
+        out.push(HotkeyStatus {
+            action: *action,
+            combo: (*combo).to_string(),
+            ok,
+            detail,
+        });
     }
+    out
 }
-
 fn unregister_hotkeys() {
     for id in [
         HK_SAVE_CLIP,
@@ -392,6 +445,19 @@ fn unregister_hotkeys() {
 // Runtime
 // ---------------------------------------------------------------------------
 
+/// Background dialog results (folder picker, toast position picker) delivered
+/// to the main loop so the capture loop never blocks on modal UI.
+enum BgMsg {
+    Folder {
+        kind: FolderKind,
+        path: Option<String>,
+    },
+    Toast {
+        confirmed: bool,
+        placement: overlay_win32::ToastPlacement,
+    },
+}
+
 struct Runtime {
     cfg: Config,
     cfg_path: PathBuf,
@@ -399,7 +465,12 @@ struct Runtime {
     segtmp: PathBuf,
     ring: ReplayRing,
     enc_cfg: EncoderConfig,
+    /// Startup snapshot of the output resolution (`None` = native capture path).
+    /// Settings marked "applies on next restart" update `cfg` for the next run
+    /// only and must never be read live by the capture loop.
+    out_res: Option<Resolution>,
     encoder_label: String,
+    caps: encoder_mft::EncoderCaps,
     vendor_ev: core_types::EncoderVendor,
     dup: DxgiDuplication,
     monitors: Vec<os_win::MonitorInfo>,
@@ -410,6 +481,7 @@ struct Runtime {
     eff_audio_kbps: u32,
     audio_fed: Vec<u64>,
     mic_muted: Arc<AtomicBool>,
+    mic_gain: Arc<AtomicU32>,
     // segment / capture state
     seg_index: u64,
     seg_local: u32,
@@ -437,6 +509,8 @@ struct Runtime {
     chime_wav: Option<Vec<u8>>,
     snapshot: Arc<Mutex<DaemonSnapshot>>,
     evt_tx: Sender<IpcEvent>,
+    hotkey_status: Vec<HotkeyStatus>,
+    bg_tx: Sender<BgMsg>,
     // stats
     started_at: Instant,
     last_stats: Instant,
@@ -478,9 +552,61 @@ impl Runtime {
 
     fn reload_hotkeys(&mut self) {
         unregister_hotkeys();
-        register_hotkeys(&self.cfg.hotkeys);
+        self.hotkey_status = register_hotkeys(&self.cfg.hotkeys);
+        self.notify_changed();
     }
 
+    /// Refresh the cached snapshot (clips + settings + hotkey status) and push
+    /// it to the attached UI so Settings reflects the change immediately.
+    fn notify_changed(&mut self) {
+        let _ = self.refresh_snapshot();
+        let snap = self.snapshot.lock().ok().map(|g| g.clone());
+        if let Some(snap) = snap {
+            self.emit(IpcEvent::Snapshot(Box::new(snap)));
+        }
+    }
+
+    fn handle_bg(&mut self, msg: BgMsg) {
+        match msg {
+            BgMsg::Folder { kind, path } => {
+                if let Some(path) = path.as_deref() {
+                    let p = PathBuf::from(path);
+                    if let Err(e) = std::fs::create_dir_all(&p) {
+                        self.emit(IpcEvent::Error {
+                            code: "folder_failed".into(),
+                            message: format!("{path}: {e}"),
+                        });
+                        return;
+                    }
+                    match kind {
+                        FolderKind::Clips => {
+                            self.cfg.clips_dir = p.clone();
+                            self.clips_dir = p.clone();
+                            self.run_quota();
+                        }
+                        FolderKind::Temp => self.cfg.temp_dir = p.clone(),
+                    }
+                    self.persist_cfg();
+                    self.notify_changed();
+                }
+                self.emit(IpcEvent::FolderPicked { kind, path });
+            }
+            BgMsg::Toast {
+                confirmed,
+                placement,
+            } => {
+                if confirmed {
+                    self.cfg.toast_placement = placement;
+                    self.persist_cfg();
+                    self.notify_changed();
+                }
+                self.emit(IpcEvent::ToastPlacementPicked {
+                    confirmed,
+                    anchor: format!("{:?}", self.cfg.toast_placement.anchor),
+                });
+            }
+        }
+    }
     fn refresh_snapshot(&mut self) -> DaemonStats {
         let files = quota::scan_clips(&self.clips_dir, &self.cfg.pinned_clips);
         let clips: Vec<ClipSummary> = files
@@ -509,12 +635,34 @@ impl Runtime {
             encoder: self.encoder_label.clone(),
             audio_tracks: self.audio_labels.clone(),
         };
-        let settings = serde_json::to_value(&self.cfg).unwrap_or(serde_json::Value::Null);
+        let mut settings = serde_json::to_value(&self.cfg).unwrap_or(serde_json::Value::Null);
+        if let Some(obj) = settings.as_object_mut() {
+            // Injected for the Settings monitor selector (not part of config.json).
+            let monitors: Vec<serde_json::Value> = self
+                .monitors
+                .iter()
+                .enumerate()
+                .map(|(i, m)| {
+                    serde_json::json!({
+                        "index": i,
+                        "label": format!(
+                            "Display {} · {}×{} @ {} Hz",
+                            i + 1,
+                            m.width(),
+                            m.height(),
+                            m.refresh_hz
+                        ),
+                    })
+                })
+                .collect();
+            obj.insert("monitors".into(), serde_json::Value::Array(monitors));
+        }
         if let Ok(mut guard) = self.snapshot.lock() {
             *guard = DaemonSnapshot {
                 stats: stats.clone(),
                 clips,
                 settings,
+                hotkey_status: self.hotkey_status.clone(),
             };
         }
         stats
@@ -656,7 +804,9 @@ impl Runtime {
             stats.audio_samples
         );
         self.push_toast(&ToastKind::clip_saved(dur_secs));
-        if let Some(wav) = &self.chime_wav {
+        if self.cfg.chime_on_save
+            && let Some(wav) = &self.chime_wav
+        {
             let _ = chime::play_chime(wav);
         }
         let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
@@ -706,7 +856,7 @@ impl Runtime {
                 &self.segtmp,
                 index,
                 self.frame_index as u64,
-                self.cfg.fps,
+                self.enc_cfg.fps,
             )?;
             let enc = self.enc.take().expect("enc present");
             let bytes = close_video_segment(enc, &self.segtmp, index)?;
@@ -755,16 +905,10 @@ impl Runtime {
 
     fn bootstrap_frame(&mut self) {
         for _ in 0..120 {
-            let got: Option<Vec<u8>> = match self.cfg.resolution {
-                Some((w, h)) => self
+            let got: Option<Vec<u8>> = match self.out_res {
+                Some(res) => self
                     .dup
-                    .capture_nv12(
-                        Resolution {
-                            width: w,
-                            height: h,
-                        },
-                        50,
-                    )
+                    .capture_nv12(res, 50)
                     .ok()
                     .flatten()
                     .map(|f| f.data),
@@ -854,17 +998,8 @@ impl Runtime {
 
         // Sample the newest desktop frame (non-blocking), keep the last one as
         // a fallback for a static desktop.
-        let got: Option<Vec<u8>> = match self.cfg.resolution {
-            Some((w, h)) => self
-                .dup
-                .capture_nv12(
-                    Resolution {
-                        width: w,
-                        height: h,
-                    },
-                    0,
-                )?
-                .map(|f| f.data),
+        let got: Option<Vec<u8>> = match self.out_res {
+            Some(res) => self.dup.capture_nv12(res, 0)?.map(|f| f.data),
             None => self
                 .dup
                 .capture(0)?
@@ -902,7 +1037,7 @@ impl Runtime {
                 &self.segtmp,
                 self.seg_index,
                 self.frame_index as u64,
-                self.cfg.fps,
+                self.enc_cfg.fps,
             )?;
             let enc = self.enc.take().expect("enc present");
             let bytes = close_video_segment(enc, &self.segtmp, self.seg_index)?;
@@ -1060,6 +1195,7 @@ impl Runtime {
             }
             IpcCommand::SetHotkey { action, combo } => {
                 use core_types::HotkeyAction::*;
+                let combo = combo.trim().to_ascii_lowercase();
                 match action {
                     SaveClip => self.cfg.hotkeys.save_clip = combo,
                     DropBookmark => self.cfg.hotkeys.bookmark = combo,
@@ -1068,8 +1204,8 @@ impl Runtime {
                     QuickPanel => self.cfg.hotkeys.quick_panel = combo,
                     ToggleOverlay => {}
                 }
-                self.reload_hotkeys();
                 self.persist_cfg();
+                self.reload_hotkeys();
             }
             IpcCommand::ExportClip { clip_id, .. } => {
                 self.emit(IpcEvent::Error {
@@ -1078,6 +1214,163 @@ impl Runtime {
                         "ExportClip({clip_id}): export presets arrive with the Phase 4 editor"
                     ),
                 });
+            }
+            // ---- Settings dashboard (Slice 4b) ---------------------------
+            IpcCommand::SetMonitor { monitor } => {
+                self.cfg.monitor = monitor.min(15) as usize;
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetResolution { width, height } => {
+                self.cfg.resolution = if width == 0 || height == 0 {
+                    None
+                } else {
+                    Some((width.max(160), height.max(120)))
+                };
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetFps { fps } => {
+                self.cfg.fps = fps.clamp(1, 240);
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetBitrate { kbps } => {
+                self.cfg.bitrate_kbps = kbps.clamp(2_000, 80_000);
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetCodec { codec } => {
+                let supported = match codec {
+                    VideoCodec::H264 => true,
+                    VideoCodec::Hevc => self.caps.hevc,
+                    VideoCodec::Av1 => self.caps.av1,
+                };
+                if !supported {
+                    self.emit(IpcEvent::Error {
+                        code: "codec_unsupported".into(),
+                        message: format!("{codec:?} has no hardware encoder on this GPU"),
+                    });
+                    return;
+                }
+                self.cfg.codec = codec;
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetCaptureCursor { enabled } => {
+                self.cfg.capture_cursor = enabled;
+                self.dup.set_capture_cursor(enabled);
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetRamCap { mb } => {
+                self.cfg.ram_cap_mb = mb.clamp(16, 65_536);
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetQuotaGb { gb } => {
+                if gb.is_finite() {
+                    self.cfg.quota_gb = gb.clamp(0.0, 1_000.0);
+                }
+                self.persist_cfg();
+                self.run_quota();
+                self.notify_changed();
+            }
+            IpcCommand::PickFolder { kind } => {
+                let tx = self.bg_tx.clone();
+                std::thread::spawn(move || {
+                    let title = match kind {
+                        FolderKind::Clips => "Choose the Leapa clips folder",
+                        FolderKind::Temp => "Choose the Leapa temp buffer folder",
+                    };
+                    let path = devices::pick_folder(title);
+                    let _ = tx.send(BgMsg::Folder { kind, path });
+                });
+            }
+            IpcCommand::SetMicGain { pct } => {
+                if pct.is_finite() {
+                    self.cfg.mic_gain_pct = pct.clamp(0.0, 200.0);
+                    self.mic_gain
+                        .store(self.cfg.mic_gain_pct.to_bits(), Ordering::Relaxed);
+                    self.persist_cfg();
+                    self.notify_changed();
+                }
+            }
+            IpcCommand::SetOutputDevice { id } => {
+                self.cfg.output_device_id = id.trim().to_string();
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetAudioBitrate { kbps } => {
+                let snapped = snap_aac_bitrate(kbps);
+                self.cfg.audio_bitrate_kbps = snapped;
+                self.eff_audio_kbps = snapped;
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetIncludeOtherApps { enabled } => {
+                self.cfg.include_other_apps = enabled;
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::SetChimeOnSave { enabled } => {
+                self.cfg.chime_on_save = enabled;
+                self.persist_cfg();
+                self.notify_changed();
+            }
+            IpcCommand::ListAudioSessions => {
+                let list: Vec<AudioSessionInfo> = audio_engine::discover_audio_sessions()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .map(|s| AudioSessionInfo {
+                        name: s.name,
+                        process_name: s.process_name,
+                        pid: s.pid,
+                        root_pid: s.root_pid,
+                        is_system_sounds: s.is_system_sounds,
+                    })
+                    .collect();
+                self.emit(IpcEvent::AudioSessions(list));
+            }
+            IpcCommand::ListOutputDevices => {
+                let list = devices::list_output_devices();
+                println!("audio: {} active output device(s)", list.len());
+                self.emit(IpcEvent::OutputDevices(list));
+            }
+            IpcCommand::PickToastPosition => {
+                let tx = self.bg_tx.clone();
+                let start = self.cfg.toast_placement;
+                std::thread::spawn(move || {
+                    let res = PositionPicker::new()
+                        .and_then(|mut p| p.run(&start, &ToastKind::clip_saved(30)));
+                    let msg = match res {
+                        Ok(outcome) => BgMsg::Toast {
+                            confirmed: outcome.confirmed,
+                            placement: outcome.placement,
+                        },
+                        Err(e) => {
+                            eprintln!("toast position picker error: {e}");
+                            BgMsg::Toast {
+                                confirmed: false,
+                                placement: start,
+                            }
+                        }
+                    };
+                    let _ = tx.send(msg);
+                });
+            }
+            IpcCommand::SetTheme { theme_id } => {
+                let id = theme_id.trim().to_ascii_lowercase();
+                if !is_theme_id(&id) {
+                    self.emit(IpcEvent::Error {
+                        code: "theme_unknown".into(),
+                        message: format!("unknown theme id: {id}"),
+                    });
+                    return;
+                }
+                self.cfg.theme_id = id;
+                self.persist_cfg();
+                self.notify_changed();
             }
         }
     }
@@ -1184,7 +1477,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         },
         monitor.output_index,
     )?;
-    dup.set_capture_cursor(true);
+    dup.set_capture_cursor(cfg.capture_cursor);
     let enc_cfg = EncoderConfig {
         codec,
         fps: cfg.fps,
@@ -1208,10 +1501,11 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
     // --- audio tracks: active app sessions (INCLUDE) + microphone ----------
     let (eff_audio_kbps, _) = nearest_supported_aac_bitrate(cfg.audio_bitrate_kbps);
     let mic_muted = Arc::new(AtomicBool::new(!cfg.mic_on));
+    let mic_gain = Arc::new(AtomicU32::new(cfg.mic_gain_pct.to_bits()));
     let mut specs: Vec<TrackSpec> = Vec::new();
     let sessions = discover_audio_sessions().unwrap_or_default();
     let me = std::process::id();
-    for s in &sessions {
+    for s in sessions.iter().filter(|_| cfg.include_other_apps) {
         if s.root_pid == 0 || s.root_pid == me {
             continue;
         }
@@ -1236,7 +1530,11 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
             TrackSpec::Mic { .. } => Some(mic_muted.clone()),
             _ => None,
         };
-        match spawn_track(spec, muted) {
+        let gain = match spec {
+            TrackSpec::Mic { .. } => Some(mic_gain.clone()),
+            _ => None,
+        };
+        match spawn_track(spec, muted, gain) {
             Ok(rt) => {
                 println!(
                     "  audio track {}: {} -> capturing",
@@ -1267,11 +1565,8 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         panel.font_family(),
         panel.display_family()
     );
-    let chime_wav = if cfg.chime_on_save {
-        Some(chime::chime_wav())
-    } else {
-        None
-    };
+    // Always synthesized: the chime toggle in Settings applies live.
+    let chime_wav = Some(chime::chime_wav());
     let icon = render_brand_icon_rgba(32)?;
     let (tray_tx, tray_rx) = channel::<TrayCommand>();
     let tray = TrayIcon::install(&icon, "Leapa", tray_tx)?;
@@ -1281,6 +1576,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         tray.hicon_raw()
     );
 
+    let hotkey_status = register_hotkeys(&cfg.hotkeys);
     let snapshot = Arc::new(Mutex::new(DaemonSnapshot {
         stats: DaemonStats {
             replay_enabled: cfg.replay_enabled,
@@ -1301,17 +1597,21 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         },
         clips: Vec::new(),
         settings: serde_json::to_value(&cfg)?,
+        hotkey_status: hotkey_status.clone(),
     }));
     let (cmd_tx, cmd_rx) = channel::<IpcCommand>();
     let (evt_tx, evt_rx) = channel::<IpcEvent>();
     let _ipc_thread = ipc::spawn_pipe_server(ipc::PIPE_NAME, snapshot.clone(), cmd_tx, evt_rx);
     println!("ipc: listening on {}", ipc::PIPE_NAME);
-    register_hotkeys(&cfg.hotkeys);
-
+    let (bg_tx, bg_rx) = channel::<BgMsg>();
     let segment_frames = ((cfg.fps as f32 * cfg.gop_seconds).round() as u32).max(1);
     let frame_dur_us = 1_000_000i64 / cfg.fps.max(1) as i64;
     let dur_100ns = 10_000_000i64 / cfg.fps.max(1) as i64;
 
+    let out_res = cfg.resolution.map(|(w, h)| Resolution {
+        width: w,
+        height: h,
+    });
     let mut rt = Runtime {
         cfg,
         cfg_path: config_path.to_path_buf(),
@@ -1319,7 +1619,9 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         segtmp,
         ring,
         enc_cfg,
+        out_res,
         encoder_label,
+        caps,
         vendor_ev,
         dup,
         monitors,
@@ -1329,6 +1631,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         eff_audio_kbps,
         audio_fed,
         mic_muted,
+        mic_gain,
         seg_index: 0,
         seg_local: 0,
         enc: None,
@@ -1353,6 +1656,8 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         chime_wav,
         snapshot,
         evt_tx,
+        hotkey_status,
+        bg_tx,
         started_at: Instant::now(),
         last_stats: Instant::now(),
         stats_ticks: 0,
@@ -1394,6 +1699,9 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
             rt.handle_ipc(cmd);
+        }
+        while let Ok(msg) = bg_rx.try_recv() {
+            rt.handle_bg(msg);
         }
         if rt.panel.is_visible() {
             let mut cmds: Vec<PanelCommand> = Vec::new();

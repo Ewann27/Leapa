@@ -407,6 +407,92 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
 - `cargo fmt --all --check` and `cargo clippy --all-targets -- -D warnings` must also stay
   green inside `src-tauri` (run there separately).
 
+## CRITICAL Settings dashboard invariants (Slice 4b, verified on AMD RX 9060 XT / Win10 19045)
+
+- IPC surface (mirrored in `ui/src/ipc.ts`): new `IpcCommand`s `SetMonitor`, `SetResolution
+  {width,height}` (0 = native), `SetFps`, `SetBitrate`, `SetCodec`, `SetCaptureCursor`,
+  `SetRamCap`, `SetQuotaGb`, `PickFolder{kind}`, `SetMicGain`, `SetOutputDevice`,
+  `SetAudioBitrate`, `SetIncludeOtherApps`, `SetChimeOnSave`, `ListAudioSessions`,
+  `ListOutputDevices`, `PickToastPosition`, `SetTheme`. New `IpcEvent`s `AudioSessions`,
+  `OutputDevices`, `FolderPicked{kind,path}`, `ToastPlacementPicked{confirmed,anchor}`.
+  `DaemonSnapshot` gained `hotkey_status: Vec<HotkeyStatus>` (bridge + UI mirror too).
+- New `Config` fields (serde defaults keep old config files valid): `capture_cursor`,
+  `output_device_id`, `include_other_apps`. `sanitized()` snaps `audio_bitrate_kbps`
+  strictly to 96/128/160/192 (`snap_aac_bitrate`, ties go up), lowercases/validates
+  `theme_id` against `THEME_IDS`. **Config enum strings are kebab/lower case**
+  (`toast_placement.anchor` = `"top-right"` / `"free"`, NOT `"TopRight"`);
+  a wrong enum string makes `Config::load` silently fall back to defaults and the daemon
+  immediately overwrites the file — keep test configs matching snapshot JSON.
+- **Restart-only settings must never be read live.** `Runtime` now snapshots the startup
+  pipeline parameters: `enc_cfg.fps` (not `self.cfg.fps`) for `flush_segment_audio`, and
+  `out_res: Option<Resolution>` (not `self.cfg.resolution`) for `capture_nv12`. Changing
+  `cfg.fps`/`resolution`/`bitrate`/`codec`/`monitor`/`ram_cap`/`include_other_apps`/
+  `output_device_id`/`temp_dir` only persists for the next start; reading them live once
+  corrupted the AAC frame target and stalled capture with
+  `Finalize(audio) 0xC00D4A44`. UI pills: live = duration/desktop/game toggles/cursor/
+  quota/mic toggle+gain/chime/hotkeys/toast position/theme/clips folder; next segment =
+  buffer mode/audio bitrate; next restart = monitor/resolution/fps/bitrate/codec/ram cap/
+  temp folder/include other apps/output device.
+- Live mechanisms: `SetReplayDuration`/`SetBufferMode`/`SetQuotaGb` (`run_quota()` runs
+  immediately)/`SetCaptureCursor` (`dup.set_capture_cursor`) apply instantly; mic gain is a
+  shared `Arc<AtomicU32>` (f32 bits) applied per block in the mic track thread with
+  `audio_engine::apply_gain` (mic opens at 100%, so gain is live and mute still zeroes
+  first); the chime WAV is always synthesized and the play site checks `cfg.chime_on_save`
+  (live); `SetAudioBitrate` snaps and updates `self.eff_audio_kbps` → next segment;
+  `SetCodec` rejects unsupported codecs with `Error{code:"codec_unsupported"}` (H.264 always
+  allowed, HEVC needs `caps.hevc`, AV1 needs `caps.av1` and the UI shows the honest
+  fallback note: MF rejects AV1 NV12 input, engine falls back to H.264 at start).
+  `src-tauri` exposes `encoder_caps` (depends on `encoder-mft`) for the codec selector.
+- Every config-mutating IPC arm calls `persist_cfg()` then `notify_changed()`
+  (`refresh_snapshot()` + push `IpcEvent::Snapshot`) so the UI updates immediately.
+  `refresh_snapshot()` injects `settings.monitors = [{index,label}]` (e.g.
+  `Display 1 · 1920×1080 @ 240 Hz`) — not persisted.
+- Hotkeys: `register_hotkeys` returns `Vec<HotkeyStatus>` (`ok=false` + calm detail for
+  empty / duplicate of another Leapa hotkey / `already taken by another app` via
+  `os_win::HotkeyError::Conflict`); `SetHotkey` lowercases, persists, then
+  `reload_hotkeys()` (unregister → register → notify). UI captures combos in
+  `HotkeyButton` (Ctrl/Alt/Shift + letter/digit/F1–F12/space; Win key ignored; Esc
+  cancels) and shows `hotkey_status` warnings inline.
+- Background modal UI never blocks the capture loop: `folders/picker` run on worker
+  threads and post `BgMsg::{Folder,Toast}` through `bg_tx/bg_rx`, drained in the main loop
+  next to `cmd_rx`. `PickFolder` → `devices::pick_folder` (IFileOpenDialog, FOS_PICKFOLDERS,
+  STA on the worker). `PickToastPosition` → `PositionPicker::run(&placement,
+  &ToastKind::clip_saved(30))` on the worker; confirmed updates `cfg.toast_placement`
+  (anchor can become `"free"` with x/y), cancel/Esc emits `confirmed:false` and leaves the
+  config untouched. Clips-folder choice updates `self.clips_dir` + runs the quota cleaner
+  live; temp-folder choice is next-restart.
+- `crates/app-daemon/src/devices.rs`: `list_output_devices()` (IMMDeviceEnumerator
+  `EnumAudioEndpoints(eRender, ACTIVE)`, `PKEY_Device_FriendlyName` must be hand-built
+  `PROPERTYKEY {fmtid a45c254e-…, pid 14}` because windows 0.101 exposes no const;
+  CLSID `bcde0395-…` also hand-built; PROPVARIANT string via `bstrVal.display()` /
+  `pwszVal.to_string()`; default endpoint flagged and sorted first). `IpcCommand` arm
+  `ListAudioSessions` maps `audio_engine::discover_audio_sessions()` to `AudioSessionInfo`.
+  Needs windows features `Win32_System_Com`, `Win32_UI_Shell_PropertiesSystem`.
+- **Named-pipe server is single-client**: `app_daemon::ipc` serves one connection at a time,
+  so while the Tauri shell is attached a second `ipc_cli` cannot connect (it exits with
+  "could not connect"). Close the UI before driving the daemon from `ipc_cli` in probes.
+  `ipc_cli --send` from PowerShell 5.1 must escape double quotes (`'{\"SetFps\":{\"fps\":60}}'`).
+- UI (`ui/`): new `components/Controls.tsx` (Card, Row+Pill, Toggle, Segmented, Slider,
+  NumberField, Dropdown, HotkeyButton) and `views/SettingsView.tsx` with five tabs
+  (Capture & Quality, Storage & Buffer, Audio, Hotkeys & Overlay, Themes & Appearance).
+  Slider thumb `transform: scale(1.12)` on `:active`, accent fill via `--pct`; buttons
+  press `scale(0.97)`; dropdown 180 ms ease-out in / 144 ms out scaling from top-right with
+  30 ms list stagger; all colors from theme CSS variables. Sidebar Settings is now
+  navigable; `App.tsx` applies `settings.theme_id` on attach/change and Settings theme
+  cards call `applyTheme` optimistically before `SetTheme`. Bitrate estimates:
+  RAM ≈ `(bitrate + audio_kbps×tracks) × duration / 8 / 1024` MB, SSD ≈
+  `kbps/8 × 3600 × 2 h × 365 / 1024²` TBW/yr.
+- Live verification (`D:\leapa-test\ui4b-probe.ps1`, shots `overlay-shot\ui4b_*.png`):
+  IPC batch persisted duration 45/fps 60/bitrate 20 Mbps/res 1920×1080/cursor off/ram cap
+  512 MB/quota 3.5 GB/gain 150%/AAC 150→160/chime on/hotkeys incl. duplicate conflict
+  (`DropBookmark ok:false`) + AudioSessions/OutputDevices events (Realtek default + AMD
+  HDMI output) with 0 daemon errors; picker drag confirmed → `anchor:"free" x:665 y:316`,
+  Esc → `confirmed:false` unchanged; folder dialog (class `#32770`) WM_CLOSE →
+  `FolderPicked{Temp,path:null}`; persisted graphite-amber loaded on attach
+  (canvas px 17,17,17); keyboard-driven Settings → Themes → Midnight Slate wrote
+  `theme_id=midnight-slate` and canvas px became 11,17,32; destroy-on-close 1→0; relaunch
+  in minimal-daylight rendered canvas 250,250,250; restored obsidian-violet.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

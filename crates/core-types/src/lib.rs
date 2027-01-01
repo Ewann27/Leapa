@@ -193,6 +193,119 @@ pub enum IpcCommand {
     SetBufferMode {
         mode: BufferMode,
     },
+    /// Capture monitor index (applies on next restart).
+    SetMonitor {
+        monitor: u32,
+    },
+    /// Output resolution; `width == 0` = native monitor resolution.
+    SetResolution {
+        width: u32,
+        height: u32,
+    },
+    /// Capture/encode frame rate (applies on next restart).
+    SetFps {
+        fps: u32,
+    },
+    /// Video bitrate in kbps, 2_000..=80_000 (applies on next restart).
+    SetBitrate {
+        kbps: u32,
+    },
+    /// Video codec (rejected with `Error{code:"codec_unsupported"}` if the GPU
+    /// has no hardware encoder for it).
+    SetCodec {
+        codec: VideoCodec,
+    },
+    /// Composite the mouse cursor into captured frames (live).
+    SetCaptureCursor {
+        enabled: bool,
+    },
+    /// Hybrid/disk RAM cap in MiB (applies on next restart).
+    SetRamCap {
+        mb: u32,
+    },
+    /// Clips-folder quota in GiB (live; the cleaner runs immediately).
+    SetQuotaGb {
+        gb: f64,
+    },
+    /// Open the native folder picker for the clips or temp folder.
+    PickFolder {
+        kind: FolderKind,
+    },
+    /// Microphone gain percentage 0..=200 (live).
+    SetMicGain {
+        pct: f32,
+    },
+    /// Preferred output (render) device id; empty = system default.
+    SetOutputDevice {
+        id: String,
+    },
+    /// AAC bitrate requested in kbps; snapped to 96/128/160/192 (next segment).
+    SetAudioBitrate {
+        kbps: u32,
+    },
+    /// Capture audio from every other app too (applies on next restart).
+    SetIncludeOtherApps {
+        enabled: bool,
+    },
+    /// Soft confirmation chime on clip save (live).
+    SetChimeOnSave {
+        enabled: bool,
+    },
+    /// Enumerate live audio sessions; replies `IpcEvent::AudioSessions`.
+    ListAudioSessions,
+    /// Enumerate active output (render) devices; replies `IpcEvent::OutputDevices`.
+    ListOutputDevices,
+    /// Launch the overlay-win32 toast position picker; replies
+    /// `IpcEvent::ToastPlacementPicked` when the user confirms or cancels.
+    PickToastPosition,
+    /// UI theme id (`obsidian-violet` / `midnight-slate` / `graphite-amber` /
+    /// `minimal-daylight`); persisted to config.json.
+    SetTheme {
+        theme_id: String,
+    },
+}
+
+/// Which folder a `PickFolder` dialog edits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FolderKind {
+    Clips,
+    Temp,
+}
+
+/// One live WASAPI audio session as listed in the Settings dashboard.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AudioSessionInfo {
+    pub name: String,
+    pub process_name: String,
+    pub pid: u32,
+    pub root_pid: u32,
+    pub is_system_sounds: bool,
+}
+
+/// One active render endpoint (output device).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutputDeviceInfo {
+    pub id: String,
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Hardware encoder capabilities as advertised by the GPU (`MFTEnumEx`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EncoderCapsDto {
+    pub h264: bool,
+    pub hevc: bool,
+    pub av1: bool,
+    pub any_hardware: bool,
+}
+
+/// Result of trying to register one global hotkey (conflict = not registered).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HotkeyStatus {
+    pub action: HotkeyAction,
+    pub combo: String,
+    pub ok: bool,
+    pub detail: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -232,6 +345,20 @@ pub enum IpcEvent {
     Error {
         code: String,
         message: String,
+    },
+    /// Reply to `ListAudioSessions`.
+    AudioSessions(Vec<AudioSessionInfo>),
+    /// Reply to `ListOutputDevices`.
+    OutputDevices(Vec<OutputDeviceInfo>),
+    /// Reply to `PickFolder` (`path: None` = cancelled).
+    FolderPicked {
+        kind: FolderKind,
+        path: Option<String>,
+    },
+    /// Reply to `PickToastPosition`.
+    ToastPlacementPicked {
+        confirmed: bool,
+        anchor: String,
     },
     /// Live statistics pushed roughly once per second.
     Stats(DaemonStats),
@@ -276,6 +403,8 @@ pub struct DaemonSnapshot {
     pub clips: Vec<ClipSummary>,
     /// Serialized daemon config (`config.json` contents).
     pub settings: serde_json::Value,
+    /// Current registration result of each global hotkey (conflicts included).
+    pub hotkey_status: Vec<HotkeyStatus>,
 }
 
 #[cfg(test)]
