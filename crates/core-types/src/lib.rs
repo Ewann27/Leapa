@@ -512,6 +512,9 @@ pub struct DaemonStats {
     pub segments: usize,
     pub buffered_seconds: f32,
     pub buffer_bytes: u64,
+    /// Process working set of the daemon (app + code + RAM replay ring).
+    #[serde(default)]
+    pub app_memory_bytes: u64,
     pub clips_count: usize,
     pub clips_bytes: u64,
     pub webview2_children: u32,

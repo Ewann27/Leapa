@@ -20,9 +20,9 @@ import {
   ipc,
   type ClipSummary,
   type DaemonStats,
-  type IpcEvent,
 } from "../ipc";
 import type { DaemonLink } from "../lib/useDaemon";
+import { useEventFeed, type DaemonEventRecord } from "../lib/events";
 
 type Toast = { id: number; text: string; kind: "success" | "warning" };
 
@@ -30,7 +30,7 @@ type Props = {
   link: DaemonLink;
   stats: DaemonStats | null;
   clips: ClipSummary[];
-  lastEvent: { evt: IpcEvent; seq: number } | null;
+  events: DaemonEventRecord[];
 };
 
 function fileName(path: string): string {
@@ -38,7 +38,7 @@ function fileName(path: string): string {
   return parts[parts.length - 1] || path;
 }
 
-export function HomeView({ link, stats, clips, lastEvent }: Props) {
+export function HomeView({ link, stats, clips, events }: Props) {
   const [saving, setSaving] = useState<"save" | "bookmark" | null>(null);
   const [toast, setToast] = useState<Toast | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -58,10 +58,8 @@ export function HomeView({ link, stats, clips, lastEvent }: Props) {
     [],
   );
 
-  // React to live daemon events forwarded by the shell.
-  useEffect(() => {
-    const evt = lastEvent?.evt;
-    if (!evt) return;
+  // React to live daemon events forwarded by the shell (drains every event).
+  useEventFeed(events, (evt) => {
     if ("ClipSaved" in evt) {
       const m = evt.ClipSaved;
       const secs = (m.range.end_us - m.range.start_us) / 1_000_000;
@@ -73,7 +71,7 @@ export function HomeView({ link, stats, clips, lastEvent }: Props) {
     } else if ("Error" in evt) {
       showToast(evt.Error.message, "warning");
     }
-  }, [lastEvent, showToast]);
+  });
 
   const connected = link.connected;
   const buffered = stats?.buffered_seconds ?? 0;
@@ -203,17 +201,24 @@ export function HomeView({ link, stats, clips, lastEvent }: Props) {
               style={{ width: `${pct}%` }}
             />
           </div>
-          <div className="mt-3 flex items-center gap-4 text-[12px] text-muted">
+          <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 text-[12px] text-muted">
             <span className="flex items-center gap-1.5">
               <Layers size={13} strokeWidth={1.8} />
               {stats?.segments ?? 0} segments
             </span>
-            <span className="flex items-center gap-1.5">
-              <HardDrive size={13} strokeWidth={1.8} />
-              {formatMB(stats?.buffer_bytes ?? 0)} buffered
+            <span title="Daemon process working set (code + frame pools + app cost)">
+              App ≈ {formatMB(stats?.app_memory_bytes ?? 0)}
+            </span>
+            <span className="flex items-center gap-1.5" title="Replay ring (RAM segments + audio sidecars)">
+              <HardDrive size={13} strokeWidth={1.8} />+ Replay buffer ≈{" "}
+              {formatMB(stats?.buffer_bytes ?? 0)}
             </span>
             <span>{clips.length} clips · {formatMB(clipsBytes)}</span>
           </div>
+          <p className="mt-2 text-[11.5px] leading-relaxed text-muted">
+            Memory is app overhead plus the replay buffer — the buffer is the rolling
+            {` ${windowSecs} s `}video ring, not a leak. Saving a clip never increases it.
+          </p>
         </section>
 
         {/* Live metrics */}

@@ -185,13 +185,58 @@ export function Slider({
   label: string;
   disabled?: boolean;
 }) {
-  const [drag, setDrag] = useState<number | null>(null);
-  const shown = drag ?? value;
-  const pct = Math.max(0, Math.min(100, ((shown - min) / Math.max(1e-9, max - min)) * 100));
-  const commit = () => {
-    if (drag !== null && drag !== value) onCommit(drag);
-    setDrag(null);
+  // Local draft while dragging / keyboard-tuning. The 1 Hz Stats/Snapshot
+  // stream keeps updating `value` from the daemon; while a draft exists the
+  // thumb follows the draft only, so remote updates can never snap it back.
+  const [draft, setDraft] = useState<number | null>(null);
+  const draftRef = useRef<number | null>(null);
+  const valueRef = useRef(value);
+  valueRef.current = value;
+  const interacting = useRef(false);
+  const settleTimer = useRef<number | null>(null);
+
+  const setDraftBoth = (v: number | null) => {
+    draftRef.current = v;
+    setDraft(v);
   };
+  const armSettle = () => {
+    if (settleTimer.current) window.clearTimeout(settleTimer.current);
+    settleTimer.current = window.setTimeout(() => {
+      setDraftBoth(null);
+    }, 2500);
+  };
+
+  // Clear the committed draft once the server value catches up.
+  useEffect(() => {
+    if (draft !== null && !interacting.current && value === draft) {
+      if (settleTimer.current) window.clearTimeout(settleTimer.current);
+      setDraftBoth(null);
+    }
+  }, [value, draft]);
+  useEffect(
+    () => () => {
+      if (settleTimer.current) window.clearTimeout(settleTimer.current);
+    },
+    [],
+  );
+
+  const shown = draft ?? value;
+  const pct = Math.max(0, Math.min(100, ((shown - min) / Math.max(1e-9, max - min)) * 100));
+
+  const finish = () => {
+    if (!interacting.current) return;
+    interacting.current = false;
+    const v = draftRef.current;
+    if (v !== null && v !== valueRef.current) {
+      onCommit(v);
+      // Hold the draft until the daemon echoes the new value (or 2.5 s), so
+      // the thumb never flickers back to the stale value on release.
+      armSettle();
+    } else if (draftRef.current !== null && valueRef.current === draftRef.current) {
+      setDraftBoth(null);
+    }
+  };
+
   return (
     <input
       type="range"
@@ -203,10 +248,32 @@ export function Slider({
       value={shown}
       disabled={disabled}
       style={{ ["--pct" as string]: `${pct}%` }}
-      onChange={(e) => setDrag(Number(e.target.value))}
-      onPointerUp={commit}
-      onKeyUp={commit}
-      onBlur={commit}
+      onPointerDown={(e) => {
+        interacting.current = true;
+        setDraftBoth(Number(e.currentTarget.value));
+      }}
+      onChange={(e) => {
+        interacting.current = true;
+        setDraftBoth(Number(e.target.value));
+      }}
+      onPointerUp={finish}
+      onPointerCancel={finish}
+      onLostPointerCapture={() => {
+        // Pointer released outside the input still ends the drag.
+        if (interacting.current) finish();
+      }}
+      onKeyUp={(e) => {
+        if (
+          ["ArrowLeft", "ArrowRight", "ArrowUp", "ArrowDown", "Home", "End", "PageUp", "PageDown"].includes(
+            e.key,
+          )
+        ) {
+          finish();
+        }
+      }}
+      onBlur={() => {
+        if (interacting.current) finish();
+      }}
     />
   );
 }
@@ -367,9 +434,32 @@ export function NumberField({
   width?: number;
   disabled?: boolean;
 }) {
+  // While the field is focused (typing) or a committed value is still in
+  // flight, remote 1 Hz updates must not overwrite the local draft.
   const [text, setText] = useState(String(value));
-  useEffect(() => setText(String(value)), [value]);
+  const [focused, setFocused] = useState(false);
+  const [pending, setPending] = useState<number | null>(null);
+  const settleTimer = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (pending !== null) {
+      if (value === pending) {
+        if (settleTimer.current) window.clearTimeout(settleTimer.current);
+        setPending(null);
+      }
+      return;
+    }
+    if (!focused) setText(String(value));
+  }, [value, focused, pending]);
+  useEffect(
+    () => () => {
+      if (settleTimer.current) window.clearTimeout(settleTimer.current);
+    },
+    [],
+  );
+
   const commit = () => {
+    setFocused(false);
     const n = Number(text);
     if (!Number.isFinite(n)) {
       setText(String(value));
@@ -377,7 +467,12 @@ export function NumberField({
     }
     const clamped = Math.max(min, Math.min(max, Math.round(n / step) * step));
     setText(String(clamped));
-    if (clamped !== value) onCommit(clamped);
+    if (clamped !== value) {
+      setPending(clamped);
+      onCommit(clamped);
+      if (settleTimer.current) window.clearTimeout(settleTimer.current);
+      settleTimer.current = window.setTimeout(() => setPending(null), 2500);
+    }
   };
   return (
     <span className="inline-flex items-center gap-1.5">
@@ -391,10 +486,16 @@ export function NumberField({
         step={step}
         value={text}
         disabled={disabled}
+        onFocus={() => setFocused(true)}
         onChange={(e) => setText(e.target.value)}
         onBlur={commit}
         onKeyDown={(e) => {
           if (e.key === "Enter") (e.target as HTMLInputElement).blur();
+          if (e.key === "Escape") {
+            setText(String(value));
+            setFocused(false);
+            (e.target as HTMLInputElement).blur();
+          }
         }}
       />
       {suffix && <span className="text-[12px] text-muted">{suffix}</span>}

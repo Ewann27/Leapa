@@ -20,6 +20,7 @@ windows = { workspace = true, features = [
 capture-engine = { path = "../capture-engine" }
 os-win = { workspace = true }
 replay-buffer = { path = "../replay-buffer" }
+png = "0.17"
 
 # Slice deps:
 # windows = { workspace = true }

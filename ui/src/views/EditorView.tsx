@@ -25,9 +25,9 @@ import {
   type CropRect,
   type DaemonSettings,
   type ExportTarget,
-  type IpcEvent,
   type TrimRange,
 } from "../ipc";
+import { useEventFeed, type DaemonEventRecord } from "../lib/events";
 import type { DaemonLink } from "../lib/useDaemon";
 
 type Toast = { id: number; text: string; kind: "success" | "warning" };
@@ -36,7 +36,7 @@ type Props = {
   link: DaemonLink;
   settings: DaemonSettings | null;
   clip: ClipSummary;
-  lastEvent: { evt: IpcEvent; seq: number } | null;
+  events: DaemonEventRecord[];
   onBack: () => void;
 };
 
@@ -119,7 +119,7 @@ function trackLabel(index: number, count: number): string {
   return `App ${index + 1}`;
 }
 
-export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
+export function EditorView({ link, settings, clip, events, onBack }: Props) {
   const videoRef = useRef<HTMLVideoElement>(null);
   const timelineRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -215,9 +215,7 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
     if (dur > 0 && trimOut === 0) setTrimOut(dur);
   }, [dur, trimOut]);
 
-  useEffect(() => {
-    const evt = lastEvent?.evt;
-    if (!evt) return;
+  useEventFeed(events, (evt) => {
     if ("ClipTracks" in evt) {
       if (evt.ClipTracks.clip_id !== clip.id) return;
       setTracks(evt.ClipTracks.tracks);
@@ -282,7 +280,7 @@ export function EditorView({ link, settings, clip, lastEvent, onBack }: Props) {
       }
       showToast(evt.Error.message, "warning");
     }
-  }, [lastEvent, clip.id, exporting, showToast]);
+  });
 
   // Restrict playback to the trim range.
   useEffect(() => {

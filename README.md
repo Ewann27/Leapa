@@ -8,7 +8,7 @@
   <img src="https://img.shields.io/badge/Tauri-v2-8B5CF6?style=flat&logo=tauri&logoColor=white" alt="Tauri v2">
   <img src="https://img.shields.io/badge/Installer-3.86%20MB-27272A?style=flat" alt="Installer 3.86 MB">
   <img src="https://img.shields.io/badge/Zero-Injection-10B981?style=flat" alt="Zero Injection">
-  <img src="https://img.shields.io/badge/Release-v1.0.0-8B5CF6?style=flat" alt="Release v1.0.0">
+  <img src="https://img.shields.io/badge/Release-v1.0.1-8B5CF6?style=flat" alt="Release v1.0.1">
 </p>
 
 <p align="center">
@@ -78,13 +78,13 @@
 
 ## Quick install
 
-1. Download the Windows installer from [GitHub Releases (v1.0.0)](https://github.com/Ewann27/Leapa/releases/tag/v1.0.0):
-   - `Leapa_1.0.0_x64-setup.exe` — NSIS installer, 3.86 MB (recommended)
-   - `Leapa_1.0.0_x64_en-US.msi` — MSI package, 5.84 MB
+1. Download the Windows installer from [GitHub Releases (v1.0.1)](https://github.com/Ewann27/Leapa/releases/tag/v1.0.1):
+   - `Leapa_1.0.1_x64-setup.exe` — NSIS installer, 3.86 MB (recommended)
+   - `Leapa_1.0.1_x64_en-US.msi` — MSI package, 5.84 MB
 2. Run the installer and launch **Leapa**. The tray daemon (`leapa-daemon.exe`) starts automatically and minimizes to the system tray if it is not already running.
 3. Press a hotkey. That's it.
 
-> **Honest notes for v1.0.0**
+> **Honest notes for v1.0.1**
 > - Installers are currently **unsigned**: Windows SmartScreen will warn until an OV certificate is configured and the build is submitted to Microsoft WDSI. The signing steps and false-positive checklist are in [docs/RELEASE_AND_SIGNING.md](docs/RELEASE_AND_SIGNING.md).
 > - The installer does **not** bundle FFmpeg. On the first export Leapa looks for a bundled `ffmpeg.exe` next to the app, a local cache, or `PATH`; if none is found it downloads a portable **LGPL** FFmpeg build with visible progress. Drop an LGPL `ffmpeg.exe` next to `Leapa.exe` for fully offline exports.
 
@@ -153,7 +153,7 @@ npx tauri build                  # MSI + NSIS installers under target\release\bu
 Pop-Location
 ```
 
-`src-tauri\target\release\bundle\nsis\Leapa_1.0.0_x64-setup.exe` is the NSIS installer; `bundle\msi\Leapa_1.0.0_x64_en-US.msi` is the MSI. See [docs/RELEASE_AND_SIGNING.md](docs/RELEASE_AND_SIGNING.md) for the full release checklist.
+`src-tauri\target\release\bundle\nsis\Leapa_1.0.1_x64-setup.exe` is the NSIS installer; `bundle\msi\Leapa_1.0.1_x64_en-US.msi` is the MSI. See [docs/RELEASE_AND_SIGNING.md](docs/RELEASE_AND_SIGNING.md) for the full release checklist.
 
 ### Workspace map
 

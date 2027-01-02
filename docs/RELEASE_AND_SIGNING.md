@@ -31,8 +31,8 @@ Outputs (relative to `src-tauri\target\release\bundle\`):
 
 | File | Purpose |
 |------|---------|
-| `nsis\Leapa_1.0.0_x64-setup.exe` | per-user installable NSIS setup (recommended) |
-| `msi\Leapa_1.0.0_x64_en-US.msi` | MSI package (WiX) |
+| `nsis\Leapa_1.0.1_x64-setup.exe` | per-user installable NSIS setup (recommended) |
+| `msi\Leapa_1.0.1_x64_en-US.msi` | MSI package (WiX) |
 | `..\Leapa.exe` | Tauri shell (WebView2, React UI) |
 | bundled `leapa-daemon.exe` | tray/capture daemon from `externalBin` (`src-tauri/binaries/leapa-daemon-x86_64-pc-windows-msvc.exe`) |
 
@@ -103,9 +103,9 @@ rest of the world). Requirements are the same everywhere:
 ```powershell
 signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com /a Leapa.exe
 signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com /a leapa-daemon.exe
-signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com /a Leapa_1.0.0_x64-setup.exe
-signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com /a Leapa_1.0.0_x64_en-US.msi
-signtool verify /pa /v Leapa_1.0.0_x64-setup.exe
+signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com /a Leapa_1.0.1_x64-setup.exe
+signtool sign /fd sha256 /td sha256 /tr http://timestamp.digicert.com /a Leapa_1.0.1_x64_en-US.msi
+signtool verify /pa /v Leapa_1.0.1_x64-setup.exe
 ```
 
    Tauri can sign during the bundle step via `bundle.windows.certificateThumbprint`,

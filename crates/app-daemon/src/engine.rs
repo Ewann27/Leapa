@@ -514,6 +514,53 @@ fn probe_clip(bytes: &[u8]) -> (u64, u32, u32, Vec<ClipAudioTrack>) {
     (duration_us, width, height, tracks)
 }
 
+/// Daemon process working set (app + code + frame pools + RAM replay ring).
+fn process_memory_bytes() -> u64 {
+    use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS};
+    use windows::Win32::System::Threading::GetCurrentProcess;
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32,
+            ..Default::default()
+        };
+        if GetProcessMemoryInfo(GetCurrentProcess(), &mut pmc, pmc.cb).is_ok() {
+            pmc.WorkingSetSize as u64
+        } else {
+            0
+        }
+    }
+}
+
+/// Suppress capture-error toasts during startup / transient DXGI re-acquire
+/// retries: only raise `EncoderWarning` after 3 s of continuous failure.
+struct CaptureErrorGate {
+    since: Option<Instant>,
+    warned: bool,
+}
+
+impl CaptureErrorGate {
+    fn new() -> Self {
+        Self {
+            since: None,
+            warned: false,
+        }
+    }
+    fn on_ok(&mut self) {
+        self.since = None;
+        self.warned = false;
+    }
+    /// Returns true exactly once when the failure streak passes 3 s.
+    fn on_error(&mut self, now: Instant) -> bool {
+        let since = *self.since.get_or_insert(now);
+        if !self.warned && now.duration_since(since) >= Duration::from_secs(3) {
+            self.warned = true;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 fn probe_clip_meta(bytes: &[u8]) -> ClipMetaLite {
     let (d, w, h, t) = probe_clip(bytes);
     ClipMetaLite {
@@ -630,6 +677,8 @@ struct Runtime {
     exports: Arc<Mutex<std::collections::HashMap<String, Arc<AtomicBool>>>>,
     /// One ffmpeg export at a time (explicit user action, never live capture).
     export_busy: Arc<AtomicBool>,
+    /// Suppresses transient capture-error toasts (3 s continuous failure gate).
+    capture_gate: CaptureErrorGate,
     // stats
     started_at: Instant,
     last_stats: Instant,
@@ -767,6 +816,7 @@ impl Runtime {
             segments: self.ring.len(),
             buffered_seconds: self.ring.total_duration_us() as f32 / 1e6,
             buffer_bytes: self.ring.total_bytes() as u64,
+            app_memory_bytes: process_memory_bytes(),
             clips_count: clips.len(),
             clips_bytes: clips.iter().map(|c| c.size_bytes).sum(),
             webview2_children: webview2_children_of_self(),
@@ -930,7 +980,12 @@ impl Runtime {
             .unwrap_or(0);
         let id = format!("leapa_replay_{unix_ms}.mp4");
         let path = self.clips_dir.join(&id);
-        let stats = self.ring.export(&path)?;
+        // Save Clip always honours the configured replay window, even when a
+        // bookmark pinned older segments or the window was just shrunk.
+        self.ring.enforce_limits();
+        let stats = self
+            .ring
+            .export_windowed(&path, self.cfg.replay_duration_secs)?;
         let dur_secs = ((stats.total_duration_us.max(0) as u64 + 500_000) / 1_000_000) as u32;
         println!(
             "  >>> SAVED {} ({} segments, {} frames, {:.2}s, audio_tracks={}, audio_frames={})",
@@ -981,7 +1036,10 @@ impl Runtime {
             println!("bookmark protection released (clip saved)");
         }
         self.run_quota();
-        let _ = self.refresh_snapshot();
+        // Push the enriched clip list (duration / audio tracks / size) to the
+        // UI immediately; previously no Snapshot was emitted after saving and
+        // the shell's provisional ClipSummary showed "0 audio tracks".
+        self.notify_changed();
         Ok(Some(path))
     }
 
@@ -1286,6 +1344,7 @@ impl Runtime {
                 self.cfg.replay_duration_secs = d.seconds();
                 self.ring
                     .set_window(self.cfg.replay_duration_secs, self.cfg.ring_max_bytes());
+                self.ring.enforce_limits();
                 self.persist_cfg();
             }
             PanelCommand::SetBufferMode(m) => {
@@ -1588,6 +1647,8 @@ impl Runtime {
                 let s = seconds.clamp(MIN_REPLAY_SECS, MAX_REPLAY_SECS);
                 self.cfg.replay_duration_secs = s;
                 self.ring.set_window(s, self.cfg.ring_max_bytes());
+                // Shrinking the window evicts older unpinned segments at once.
+                self.ring.enforce_limits();
                 self.persist_cfg();
             }
             IpcCommand::SetBufferMode { mode } => {
@@ -2158,6 +2219,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
             segments: 0,
             buffered_seconds: 0.0,
             buffer_bytes: 0,
+            app_memory_bytes: 0,
             clips_count: 0,
             clips_bytes: 0,
             webview2_children: 0,
@@ -2230,6 +2292,7 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
         clip_cache: std::collections::HashMap::new(),
         exports: Arc::new(Mutex::new(std::collections::HashMap::new())),
         export_busy: Arc::new(AtomicBool::new(false)),
+        capture_gate: CaptureErrorGate::new(),
         started_at: Instant::now(),
         last_stats: Instant::now(),
         stats_ticks: 0,
@@ -2291,11 +2354,16 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
             break;
         }
 
-        if let Err(e) = rt.tick_capture() {
-            eprintln!("capture/encode error: {e}");
-            let _ = rt.flush_current_segment();
-            rt.push_toast(&ToastKind::EncoderWarning(e.to_string()));
-            std::thread::sleep(Duration::from_millis(200));
+        match rt.tick_capture() {
+            Ok(()) => rt.capture_gate.on_ok(),
+            Err(e) => {
+                eprintln!("capture/encode error: {e}");
+                let _ = rt.flush_current_segment();
+                if rt.capture_gate.on_error(Instant::now()) {
+                    rt.push_toast(&ToastKind::EncoderWarning(e.to_string()));
+                }
+                std::thread::sleep(Duration::from_millis(200));
+            }
         }
 
         if rt.last_stats.elapsed() >= Duration::from_secs(1) {
@@ -2335,6 +2403,43 @@ pub fn run(config_path: &Path, run_seconds: Option<f32>) -> Result<(), Box<dyn s
     let _ = std::fs::remove_dir_all(&rt.segtmp);
     println!("=== leapa-daemon stopped ===");
     Ok(())
+}
+
+#[cfg(test)]
+mod hotfix_tests {
+    use super::*;
+
+    #[test]
+    fn capture_error_toast_waits_for_three_seconds_of_continuous_failure() {
+        let mut gate = CaptureErrorGate::new();
+        let t0 = Instant::now();
+        // Transient startup glitches (< 3 s) never raise a toast.
+        assert!(!gate.on_error(t0));
+        assert!(!gate.on_error(t0 + Duration::from_millis(500)));
+        assert!(!gate.on_error(t0 + Duration::from_millis(2900)));
+        // Continuous failure past 3 s toasts exactly once.
+        assert!(gate.on_error(t0 + Duration::from_secs(3)));
+        assert!(!gate.on_error(t0 + Duration::from_secs(4)));
+        // A successful tick resets the streak: the next streak toasts again.
+        gate.on_ok();
+        let t1 = t0 + Duration::from_secs(10);
+        assert!(!gate.on_error(t1));
+        assert!(gate.on_error(t1 + Duration::from_secs(3)));
+        // Short failures separated by success never toast.
+        gate.on_ok();
+        let t2 = t1 + Duration::from_secs(20);
+        assert!(!gate.on_error(t2));
+        gate.on_ok();
+        assert!(!gate.on_error(t2 + Duration::from_millis(2500)));
+    }
+
+    #[test]
+    fn process_memory_reports_a_positive_working_set() {
+        assert!(
+            process_memory_bytes() > 1_000_000,
+            "working set should be > 1 MB"
+        );
+    }
 }
 
 #[cfg(test)]

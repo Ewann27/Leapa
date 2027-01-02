@@ -18,19 +18,22 @@ pub use thumb::{Thumbnail, grab_thumbnail_rgba};
 
 use core_types::{EncoderConfig, EncoderVendor};
 use windows::Win32::Media::MediaFoundation::{
-    IMFActivate, IMFAttributes, IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample,
-    IMFSinkWriter, MF_LOW_LATENCY, MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION,
-    MF_MT_AAC_PAYLOAD_TYPE, MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND,
-    MF_MT_AUDIO_BITS_PER_SAMPLE, MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS,
-    MF_MT_AUDIO_SAMPLES_PER_SECOND, MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
-    MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL, MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO,
-    MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE, MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES,
-    MF_MT_YUV_MATRIX, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFAudioFormat_AAC,
-    MFAudioFormat_Float, MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer,
-    MFCreateSample, MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
+    CODECAPI_AVEncCommonMaxBitRate, CODECAPI_AVEncCommonMeanBitRate,
+    CODECAPI_AVEncCommonRateControlMode, CODECAPI_AVEncMPVGOPSize, IMFActivate, IMFAttributes,
+    IMFByteStream, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSinkWriter, MF_LOW_LATENCY,
+    MF_MT_AAC_AUDIO_PROFILE_LEVEL_INDICATION, MF_MT_AAC_PAYLOAD_TYPE,
+    MF_MT_ALL_SAMPLES_INDEPENDENT, MF_MT_AUDIO_AVG_BYTES_PER_SECOND, MF_MT_AUDIO_BITS_PER_SAMPLE,
+    MF_MT_AUDIO_BLOCK_ALIGNMENT, MF_MT_AUDIO_NUM_CHANNELS, MF_MT_AUDIO_SAMPLES_PER_SECOND,
+    MF_MT_AVG_BITRATE, MF_MT_DEFAULT_STRIDE, MF_MT_FIXED_SIZE_SAMPLES, MF_MT_FRAME_RATE,
+    MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_MPEG2_LEVEL,
+    MF_MT_MPEG2_PROFILE, MF_MT_PIXEL_ASPECT_RATIO, MF_MT_SAMPLE_SIZE, MF_MT_SUBTYPE,
+    MF_MT_TRANSFER_FUNCTION, MF_MT_VIDEO_PRIMARIES, MF_MT_YUV_MATRIX,
+    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_VERSION, MFAudioFormat_AAC, MFAudioFormat_Float,
+    MFCreateAttributes, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFCreateSinkWriterFromURL, MFMediaType_Audio, MFMediaType_Video, MFStartup,
     MFT_CATEGORY_VIDEO_ENCODER, MFT_ENUM_FLAG_HARDWARE, MFT_REGISTER_TYPE_INFO, MFTEnumEx,
     MFVideoFormat_AV1, MFVideoFormat_H264, MFVideoFormat_HEVC, MFVideoFormat_NV12,
+    eAVEncCommonRateControlMode_CBR,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoTaskMemFree};
 use windows::core::{GUID, PCWSTR};
@@ -249,8 +252,53 @@ impl H264SinkWriter {
             inp.SetUINT32(&MF_MT_VIDEO_PRIMARIES, 2 /* BT709 */)
                 .map_err(|e| EncoderError::MF(e.to_string()))?;
 
-            sink.SetInputMediaType(stream, &inp, None::<&IMFAttributes>)
-                .map_err(|e| EncoderError::MF(format!("SetInputMediaType: {e}")))?;
+            // Rate control: MF_MT_AVG_BITRATE alone is only a hint. AMD AMF (and
+            // some other hardware encoder MFTs) default to an unconstrained /
+            // peak mode that overshoots the requested average by ~2x (measured:
+            // 15 Mbps requested -> 28.9 Mbps on a real clip). Pass the encoder
+            // properties through the Sink Writer's encoding-parameters
+            // attribute store (third argument of SetInputMediaType): CBR with
+            // mean = target and max = 1.1x target, plus the GOP length so
+            // keyframes land on our segment grid. Measured on worst-case noise:
+            // 12 Mbps target -> 12.4-12.5 Mbps (1.03-1.04x).
+            let mean_bps = cfg.bitrate_kbps.max(100).saturating_mul(1_000);
+            let max_bps = ((mean_bps as u64 * 11 / 10).min(u32::MAX as u64)) as u32;
+            let gop = ((cfg.fps as f32 * cfg.gop_seconds).round() as u32).clamp(1, 600);
+            let params: windows::core::Result<IMFAttributes> = (|| {
+                let mut opt: Option<IMFAttributes> = None;
+                MFCreateAttributes(&mut opt, 4)?;
+                let a = opt.expect("attributes created");
+                a.SetUINT32(
+                    &CODECAPI_AVEncCommonRateControlMode,
+                    eAVEncCommonRateControlMode_CBR.0 as u32,
+                )?;
+                a.SetUINT32(&CODECAPI_AVEncCommonMeanBitRate, mean_bps)?;
+                a.SetUINT32(&CODECAPI_AVEncCommonMaxBitRate, max_bps)?;
+                a.SetUINT32(&CODECAPI_AVEncMPVGOPSize, gop)?;
+                Ok(a)
+            })();
+            let set_in = match &params {
+                Ok(p) => match sink.SetInputMediaType(stream, &inp, Some(p)) {
+                    Ok(()) => {
+                        eprintln!(
+                            "encoder-mft: rate control CBR mean={mean_bps} max={max_bps} gop={gop} ({} kbps target)",
+                            cfg.bitrate_kbps
+                        );
+                        Ok(())
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "encoder-mft: rate-control params rejected ({e}); retrying without them"
+                        );
+                        sink.SetInputMediaType(stream, &inp, None::<&IMFAttributes>)
+                    }
+                },
+                Err(e) => {
+                    eprintln!("encoder-mft: encoder params alloc failed ({e})");
+                    sink.SetInputMediaType(stream, &inp, None::<&IMFAttributes>)
+                }
+            };
+            set_in.map_err(|e| EncoderError::MF(format!("SetInputMediaType: {e}")))?;
             sink.BeginWriting()
                 .map_err(|e| EncoderError::MF(format!("BeginWriting: {e}")))?;
 

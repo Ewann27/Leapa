@@ -20,8 +20,8 @@ import {
   formatMB,
   invokeCommand,
   type ClipSummary,
-  type IpcEvent,
 } from "../ipc";
+import { useEventFeed, type DaemonEventRecord } from "../lib/events";
 import type { DaemonLink } from "../lib/useDaemon";
 import { Segmented } from "../components/Controls";
 
@@ -31,7 +31,7 @@ type Toast = { id: number; text: string; kind: "success" | "warning" };
 type Props = {
   link: DaemonLink;
   clips: ClipSummary[];
-  lastEvent: { evt: IpcEvent; seq: number } | null;
+  events: DaemonEventRecord[];
   onOpenEditor: (clip: ClipSummary) => void;
 };
 
@@ -253,7 +253,7 @@ function ClipCard({
   );
 }
 
-export function LibraryView({ link, clips, lastEvent, onOpenEditor }: Props) {
+export function LibraryView({ link, clips, events, onOpenEditor }: Props) {
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<Filter>("all");
   const [confirmDelete, setConfirmDelete] = useState<string | null>(null);
@@ -273,9 +273,7 @@ export function LibraryView({ link, clips, lastEvent, onOpenEditor }: Props) {
     [],
   );
 
-  useEffect(() => {
-    const evt = lastEvent?.evt;
-    if (!evt) return;
+  useEventFeed(events, (evt) => {
     if ("ClipDeleted" in evt) {
       setBusy(null);
       setConfirmDelete(null);
@@ -284,7 +282,7 @@ export function LibraryView({ link, clips, lastEvent, onOpenEditor }: Props) {
       setBusy(null);
       showToast(evt.Error.message, "warning");
     }
-  }, [lastEvent, showToast]);
+  });
 
   const counts = useMemo(
     () => ({

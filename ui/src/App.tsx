@@ -19,7 +19,7 @@ const NAV: { id: ViewId; label: string; icon: typeof House }[] = [
 ];
 
 export default function App() {
-  const { link, stats, clips, settings, hotkeyStatus, lastEvent } = useDaemon();
+  const { link, stats, clips, settings, hotkeyStatus, events } = useDaemon();
   const [view, setView] = useState<ViewId>("home");
   const [editorClipId, setEditorClipId] = useState<string | null>(null);
 
@@ -96,7 +96,7 @@ export default function App() {
 
       <main className="flex min-w-0 flex-1 flex-col pt-7">
         {effectiveView === "home" && (
-          <HomeView link={link} stats={stats} clips={clips} lastEvent={lastEvent} />
+          <HomeView link={link} stats={stats} clips={clips} events={events} />
         )}
         {effectiveView === "settings" && (
           <SettingsView
@@ -104,14 +104,14 @@ export default function App() {
             stats={stats}
             settings={settings}
             hotkeyStatus={hotkeyStatus}
-            lastEvent={lastEvent}
+            events={events}
           />
         )}
         {effectiveView === "library" && (
           <LibraryView
             link={link}
             clips={clips}
-            lastEvent={lastEvent}
+            events={events}
             onOpenEditor={(clip) => {
               setEditorClipId(clip.id);
               setView("editor");
@@ -123,7 +123,7 @@ export default function App() {
             link={link}
             settings={settings}
             clip={editorClip}
-            lastEvent={lastEvent}
+            events={events}
             onBack={() => setView("library")}
           />
         )}

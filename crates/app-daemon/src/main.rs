@@ -9,6 +9,8 @@
 //!   cargo run -p app-daemon --bin leapa-daemon -- --config D:\leapa-test\leapa-config.json
 //!   cargo run -p app-daemon --bin leapa-daemon -- --config D:\leapa-test\leapa-config.json --run-seconds 20
 
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
 use std::path::PathBuf;
 
 fn print_usage() {

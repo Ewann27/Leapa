@@ -6,18 +6,22 @@ import {
   type DaemonSettings,
   type DaemonStats,
   type HotkeyStatus,
-  type IpcEvent,
 } from "../ipc";
+import type { DaemonEventRecord } from "./events";
 
 export type DaemonLink = {
   connected: boolean;
   lastError: string | null;
 };
 
+const MAX_EVENTS = 64;
+
 /**
  * Live daemon link: caches the shell's state, listens for forwarded
- * `IpcEvent`s (`leapa://event`) and polls the link every 1.5 s so the offline →
- * connected transition shows up even while the daemon is not running.
+ * `IpcEvent`s (`leapa://event`) into an ordered feed (views drain it with
+ * `useEventFeed`, so no event is lost when several arrive in one React batch)
+ * and polls the link every 1.5 s so the offline → connected transition shows
+ * up even while the daemon is not running.
  */
 export function useDaemon() {
   const [link, setLink] = useState<DaemonLink>({ connected: false, lastError: null });
@@ -25,7 +29,7 @@ export function useDaemon() {
   const [clips, setClips] = useState<ClipSummary[]>([]);
   const [settings, setSettings] = useState<DaemonSettings | null>(null);
   const [hotkeyStatus, setHotkeyStatus] = useState<HotkeyStatus[]>([]);
-  const [lastEvent, setLastEvent] = useState<{ evt: IpcEvent; seq: number } | null>(null);
+  const [events, setEvents] = useState<DaemonEventRecord[]>([]);
   const seqRef = useRef(0);
 
   useEffect(() => {
@@ -46,7 +50,12 @@ export function useDaemon() {
     void listenDaemonEvents((evt) => {
       if (!alive) return;
       seqRef.current += 1;
-      setLastEvent({ evt, seq: seqRef.current });
+      const rec: DaemonEventRecord = { evt, seq: seqRef.current };
+      setEvents((prev) => {
+        const next = prev.length >= MAX_EVENTS ? prev.slice(prev.length - (MAX_EVENTS - 1)) : prev.slice();
+        next.push(rec);
+        return next;
+      });
       if ("Snapshot" in evt) {
         setStats(evt.Snapshot.stats);
         setClips(evt.Snapshot.clips);
@@ -74,5 +83,5 @@ export function useDaemon() {
     };
   }, []);
 
-  return { link, stats, clips, settings, hotkeyStatus, lastEvent };
+  return { link, stats, clips, settings, hotkeyStatus, events };
 }

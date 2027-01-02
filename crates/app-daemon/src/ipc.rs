@@ -214,6 +214,7 @@ mod tests {
             segments: 0,
             buffered_seconds: 0.0,
             buffer_bytes: 0,
+            app_memory_bytes: 0,
             clips_count: 0,
             clips_bytes: 0,
             webview2_children: 0,

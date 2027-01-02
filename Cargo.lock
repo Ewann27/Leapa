@@ -22,7 +22,7 @@ checksum = "a5b13bfb3f64e9155c470b8d0b16e1dd2d18bb800d6733af3e0eb9815c32edc2"
 
 [[package]]
 name = "app-daemon"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "audio-engine",
  "capture-engine",
@@ -40,7 +40,7 @@ dependencies = [
 
 [[package]]
 name = "audio-engine"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "core-types",
  "serde",
@@ -103,7 +103,7 @@ checksum = "776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c"
 
 [[package]]
 name = "capture-engine"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "core-types",
  "os-win",
@@ -138,7 +138,7 @@ checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
 name = "clip-processor"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "core-types",
  "ffmpeg-sidecar",
@@ -165,7 +165,7 @@ dependencies = [
 
 [[package]]
 name = "core-types"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "serde",
  "serde_json",
@@ -188,11 +188,12 @@ checksum = "92773504d58c093f6de2459af4af33faa518c13451eb8f2b5698ed3d36e7c813"
 
 [[package]]
 name = "encoder-mft"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "capture-engine",
  "core-types",
  "os-win",
+ "png",
  "replay-buffer",
  "thiserror",
  "windows",
@@ -422,7 +423,7 @@ checksum = "9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50"
 
 [[package]]
 name = "os-win"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "core-types",
  "serde",
@@ -432,7 +433,7 @@ dependencies = [
 
 [[package]]
 name = "overlay-win32"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "core-types",
  "os-win",
@@ -501,7 +502,7 @@ checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "replay-buffer"
-version = "1.0.0"
+version = "1.0.1"
 dependencies = [
  "capture-engine",
  "core-types",

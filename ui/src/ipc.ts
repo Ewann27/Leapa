@@ -78,6 +78,7 @@ export type DaemonStats = {
   segments: number;
   buffered_seconds: number;
   buffer_bytes: number;
+  app_memory_bytes: number;
   clips_count: number;
   clips_bytes: number;
   webview2_children: number;

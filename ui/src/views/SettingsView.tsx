@@ -29,11 +29,11 @@ import {
   type HotkeyAction,
   type HotkeyStatus,
   type IpcCommand,
-  type IpcEvent,
   type OutputDeviceInfo,
   type VideoCodec,
 } from "../ipc";
 import type { DaemonLink } from "../lib/useDaemon";
+import { useEventFeed, type DaemonEventRecord } from "../lib/events";
 import { applyTheme, THEMES, type ThemeId } from "../lib/theme";
 import {
   Card,
@@ -65,7 +65,7 @@ type Props = {
   stats: DaemonStats | null;
   settings: DaemonSettings | null;
   hotkeyStatus: HotkeyStatus[];
-  lastEvent: { evt: IpcEvent; seq: number } | null;
+  events: DaemonEventRecord[];
 };
 
 const RESOLUTIONS: [number, number][] = [
@@ -148,7 +148,7 @@ function SliderRow({
   );
 }
 
-export function SettingsView({ link, stats, settings, hotkeyStatus, lastEvent }: Props) {
+export function SettingsView({ link, stats, settings, hotkeyStatus, events }: Props) {
   const [tab, setTab] = useState<TabId>("capture");
   const [toast, setToast] = useState<Toast | null>(null);
   const toastTimer = useRef<number | null>(null);
@@ -190,13 +190,15 @@ export function SettingsView({ link, stats, settings, hotkeyStatus, lastEvent }:
     void fetchEncoderCaps().then(setCaps);
   }, []);
 
-  // React to daemon events (dialog results, async lists, errors).
-  useEffect(() => {
-    const evt = lastEvent?.evt;
-    if (!evt) return;
+  // React to daemon events (dialog results, async lists, errors). Drained in
+  // order so FolderPicked is never lost when a Snapshot/Stats arrives in the
+  // same batch.
+  useEventFeed(events, (evt) => {
     if ("Error" in evt) {
+      if (evt.Error.code === "folder_failed") setPicking(null);
       showToast(evt.Error.message, "warning");
     } else if ("FolderPicked" in evt) {
+      setPicking(null);
       setPicking(null);
       if (evt.FolderPicked.path) {
         showToast(
@@ -215,7 +217,7 @@ export function SettingsView({ link, stats, settings, hotkeyStatus, lastEvent }:
       setDevices(evt.OutputDevices);
       setDevicesBusy(false);
     }
-  }, [lastEvent, showToast]);
+  });
 
   // Lazy-load audio tab data the first time it opens.
   useEffect(() => {

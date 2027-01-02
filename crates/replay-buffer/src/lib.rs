@@ -312,7 +312,7 @@ impl ReplayRing {
     }
 
     /// Evict oldest **unpinned** segments until inside the window and byte budget.
-    fn enforce_limits(&mut self) {
+    pub fn enforce_limits(&mut self) {
         let window_us = self.cfg.window_seconds as i64 * 1_000_000;
         // First, spill RAM to disk in Hybrid mode if over cap.
         if self.cfg.mode == BufferMode::Hybrid {
@@ -358,15 +358,50 @@ impl ReplayRing {
     /// Losslessly stitch all buffered segments into one playable MP4 at `out_path`
     /// (multi-track when the segments carry audio sidecars; faststart in both cases).
     pub fn export(&self, out_path: &Path) -> Result<ExportStats, BufferError> {
-        let params = self.merge()?;
-        let audio = self.merge_audio()?;
+        self.export_range(0, out_path)
+    }
+
+    /// Export only the newest segments that fit inside `window_seconds`
+    /// (always at least the newest segment). Save Clip uses this so a shrunken
+    /// replay window can never export older footage that is still pinned or
+    /// pending eviction.
+    pub fn export_windowed(
+        &self,
+        out_path: &Path,
+        window_seconds: u32,
+    ) -> Result<ExportStats, BufferError> {
+        self.export_range(self.window_start_index(window_seconds), out_path)
+    }
+
+    /// Index of the oldest segment contained in the newest `window_seconds`.
+    pub fn window_start_index(&self, window_seconds: u32) -> usize {
+        if self.segments.is_empty() {
+            return 0;
+        }
+        let window_us = window_seconds.max(1) as i64 * 1_000_000;
+        let mut acc = 0i64;
+        let mut start = self.segments.len() - 1;
+        for i in (0..self.segments.len()).rev() {
+            let d = self.segments[i].duration_us.max(0);
+            if acc > 0 && acc + d > window_us {
+                break;
+            }
+            acc += d;
+            start = i;
+        }
+        start
+    }
+
+    fn export_range(&self, start_idx: usize, out_path: &Path) -> Result<ExportStats, BufferError> {
+        let params = self.merge_from(start_idx)?;
+        let audio = self.merge_audio_from(start_idx)?;
         let bytes = mux_multitrack(&params, &audio);
         if let Some(parent) = out_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
         std::fs::write(out_path, &bytes)?;
         Ok(ExportStats {
-            segments: self.segments.len(),
+            segments: self.segments.len() - start_idx,
             total_samples: params.samples.len(),
             keyframes: params.samples.iter().filter(|s| s.is_sync).count(),
             total_duration_us: (params
@@ -385,11 +420,16 @@ impl ReplayRing {
     /// [`ReplayRing::export`]). Rescales per-segment durations onto a common
     /// timescale and asserts no frame gap at boundaries.
     pub fn merge(&self) -> Result<VideoParams, BufferError> {
-        if self.segments.is_empty() {
+        self.merge_from(0)
+    }
+
+    /// Merge segments from `start_idx` to the newest one.
+    pub fn merge_from(&self, start_idx: usize) -> Result<VideoParams, BufferError> {
+        if self.segments.is_empty() || start_idx >= self.segments.len() {
             return Err(BufferError::Empty);
         }
         let mut merged: Option<VideoParams> = None;
-        for seg in &self.segments {
+        for seg in self.segments.iter().skip(start_idx) {
             let bytes = seg.data.bytes()?;
             let vp = demux(&bytes)?;
             match &mut merged {
@@ -418,15 +458,20 @@ impl ReplayRing {
     /// must match in later segments; samples are appended in segment order with
     /// durations rescaled onto the track's common timescale.
     pub fn merge_audio(&self) -> Result<Vec<AudioParams>, BufferError> {
-        if self.segments.is_empty() {
+        self.merge_audio_from(0)
+    }
+
+    /// Merge audio sidecars from `start_idx` to the newest segment.
+    pub fn merge_audio_from(&self, start_idx: usize) -> Result<Vec<AudioParams>, BufferError> {
+        if self.segments.is_empty() || start_idx >= self.segments.len() {
             return Err(BufferError::Empty);
         }
-        let n_tracks = self.segments[0].audio.len();
+        let n_tracks = self.segments[start_idx].audio.len();
         if n_tracks == 0 {
             return Ok(Vec::new());
         }
         let mut merged: Vec<AudioParams> = Vec::with_capacity(n_tracks);
-        for seg in &self.segments {
+        for seg in self.segments.iter().skip(start_idx) {
             if seg.audio.len() != n_tracks {
                 return Err(BufferError::TrackMismatch {
                     expected: n_tracks,
@@ -595,6 +640,39 @@ mod tests {
         open.push(seg_bytes(30), 1_000_000).unwrap();
         assert!(open.total_duration_us() <= 2_000_000 + 1);
         assert!(!open.segments.iter().any(|s| s.id == first));
+    }
+
+    #[test]
+    fn windowed_export_never_exceeds_shrunk_window_even_when_pinned() {
+        let mut ring = ram_ring();
+        for _ in 0..6 {
+            ring.push(seg_bytes(30), 1_000_000).unwrap(); // 6 x 1s
+        }
+        assert_eq!(ring.window_start_index(4), 2);
+        assert_eq!(ring.window_start_index(60), 0);
+        assert_eq!(ring.window_start_index(1), 5);
+        // Pin everything (bookmark), shrink window: eviction is blocked by the
+        // pinned head, but the windowed export still reports only the newest 3 s.
+        ring.pin_range(0, ring.total_duration_us());
+        ring.set_window(3, usize::MAX);
+        ring.enforce_limits();
+        assert_eq!(ring.len(), 6, "pinned segments survive eviction");
+        let dir = std::env::temp_dir().join("leapa_ring_windowed_export_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("windowed.mp4");
+        let stats = ring.export_windowed(&out, 3).unwrap();
+        assert_eq!(stats.segments, 3);
+        assert!(
+            stats.total_duration_us <= 3_000_000,
+            "export capped at the configured window, got {} us",
+            stats.total_duration_us
+        );
+        let bytes = std::fs::read(&out).unwrap();
+        let v = demux(&bytes).unwrap();
+        let total: u64 = v.samples.iter().map(|s| s.duration as u64).sum();
+        assert!(total * 1_000_000 / v.timescale as u64 <= 3_000_000);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

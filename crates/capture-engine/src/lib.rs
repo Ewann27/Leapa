@@ -377,6 +377,11 @@ impl DxgiDuplication {
         timeout_ms: u32,
     ) -> Result<Option<Nv12Frame>, CaptureError> {
         self.ensure_scaler(target)?;
+        // Self-heal: a previous ACCESS_LOST can leave the session empty; try to
+        // re-acquire instead of failing with "no duplication session" forever.
+        if self.duplication.is_none() {
+            self.acquire_duplication()?;
+        }
         let dup = self
             .duplication
             .as_ref()
@@ -389,9 +394,10 @@ impl DxgiDuplication {
                     return Ok(None);
                 }
                 if e.code() == DXGI_ERROR_ACCESS_LOST {
+                    // Re-acquire; transient failures just retry on the next tick.
                     self.duplication = None;
-                    self.acquire_duplication()?;
                     self.scaler = None;
+                    let _ = self.acquire_duplication();
                     return Ok(None);
                 }
                 return Err(CaptureError::Dxgi(format!("AcquireNextFrame: {e}")));
@@ -554,6 +560,9 @@ impl DxgiDuplication {
     /// transparently re-acquired and `Ok(None)` is returned for the caller to
     /// retry — recording never silently stops.
     pub fn capture(&mut self, timeout_ms: u32) -> Result<Option<BgraFrame>, CaptureError> {
+        if self.duplication.is_none() {
+            self.acquire_duplication()?;
+        }
         let dup = self
             .duplication
             .as_ref()
@@ -566,9 +575,10 @@ impl DxgiDuplication {
                     return Ok(None);
                 }
                 if e.code() == DXGI_ERROR_ACCESS_LOST {
-                    // Re-acquire and let the caller retry on the next tick.
+                    // Re-acquire; transient failures just retry on the next tick.
                     self.duplication = None;
-                    self.acquire_duplication()?;
+                    self.last_pointer = None;
+                    let _ = self.acquire_duplication();
                     return Ok(None);
                 }
                 return Err(CaptureError::Dxgi(format!("AcquireNextFrame: {e}")));

@@ -162,9 +162,23 @@ impl Bridge {
                     stats.clips_bytes = st.clips.iter().map(|c| c.size_bytes).sum();
                 }
             }
+            IpcEvent::Clips(list) => {
+                st.clips = list.clone();
+                if let Some(stats) = st.stats.as_mut() {
+                    stats.clips_count = st.clips.len();
+                    stats.clips_bytes = st.clips.iter().map(|c| c.size_bytes).sum();
+                }
+            }
             _ => {}
         }
         st.updated_at_ms = now_ms();
+        // After a clip is saved, immediately ask for the enriched clip list so
+        // the cache never lingers on the provisional "0 audio tracks" entry.
+        if matches!(evt, IpcEvent::ClipSaved(_))
+            && let Some(w) = inner.writer.as_mut()
+        {
+            let _ = w.write_all(b"\"ListClips\"\n");
+        }
     }
 }
 
@@ -281,6 +295,7 @@ mod tests {
             segments: 2,
             buffered_seconds: 4.0,
             buffer_bytes: 1_048_576,
+            app_memory_bytes: 0,
             clips_count: 0,
             clips_bytes: 0,
             webview2_children: 0,

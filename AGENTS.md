@@ -725,6 +725,81 @@ Verified: `--res 720p --fps 60 --seconds 20` -> 1200 frames, 20.00 s, fps~60.0 o
   `open_app` example → `launched …leapa-shell.exe` then `focused existing window`;
   closing that shell leaves the daemon running.
 
+## CRITICAL v1.0.0 hotfix invariants (post-install bugfix pass, verified on AMD RX 9060 XT / Win10 19045)
+
+- **Encoder rate control (bug: 88.8 s clip = 321 MB ≈ 28.9 Mbps with `bitrate_kbps: 15000`
+  in config.json).** `MF_MT_AVG_BITRATE` on the output media type is only a hint; the AMD
+  AMF hardware MFT defaults to an unbounded mode and overshoots ~1.9×. `H264SinkWriter::new`
+  now passes an `IMFAttributes` encoder-parameter store as the THIRD argument of
+  `SetInputMediaType`: `CODECAPI_AVEncCommonRateControlMode = eAVEncCommonRateControlMode_CBR`,
+  `CODECAPI_AVEncCommonMeanBitRate = bitrate_kbps*1000`,
+  `CODECAPI_AVEncCommonMaxBitRate = 1.1 × mean`, `CODECAPI_AVEncMPVGOPSize =
+  round(fps * gop_seconds)`. If the encoder rejects the store, retry with `None` (logged).
+  Probe: `cargo run -p encoder-mft --example bitrate_probe -- 12000 6 60` (noise frames).
+  Measured: PeakConstrainedVBR 1.27–1.64×; **CBR 1.03–1.07×** (12 Mbps → 12.4–12.5 Mbps);
+  real daemon capture/save at 12 Mbps → 12.3 Mbps. Default `bitrate_kbps` is now
+  `DEFAULT_BITRATE_KBPS = 12_000` (~135 MB per 90 s) instead of 8 Mbps.
+- **Thumbnails (bug: no thumbnail on the 320 MB clip).** Root cause was NOT file size: the
+  Win10 H.264 decoder MFT rejects `SetCurrentMediaType(RGB32)` with `0xC00D36B4`
+  (`MF_E_INVALIDMEDIATYPE`) and the UI swallowed the error → poster fallback everywhere.
+  `encoder_mft::thumb` now requests **NV12** (decoder-native) first and converts with its
+  own BT.709 limited-range NV12→RGBA (`downscale_nv12`, negative-stride aware), falls back
+  to RGB32 only if NV12 is refused, retries once (fresh reader) and returns/logs the exact
+  HRESULT (`eprintln!("thumbnail: …")`). UI logs `console.warn` on failure. Probe:
+  `cargo run -p encoder-mft --example thumb_probe -- <clip> [out.png]` → real clip OK
+  320×181, Library card variety 251.
+- **"0 audio tracks" on a freshly saved clip.** Two-part cause: (a) daemon `save_clip`
+  only refreshed its internal snapshot and never emitted a `Snapshot`/`Clips` event; (b)
+  `src-tauri` bridge fabricated a placeholder `ClipSummary` on `ClipSaved` with
+  `audio_tracks: 0`, and `daemon_state` polls returned that cache. Fix: daemon calls
+  `notify_changed()` after saving; the bridge handles `IpcEvent::Clips`, and after
+  `ClipSaved` immediately writes `"ListClips"\n` on the pipe so the enriched list
+  (duration / width×height / audio_tracks) replaces the provisional entry within ms.
+- **Window shrink saved ~160 s (bug 4).** `ReplayRing::export_windowed(path, window_seconds)`
+  + `window_start_index` (newest suffix whose cumulative duration ≤ window, always ≥ 1
+  segment) and `merge_from`/`merge_audio_from(start_idx)` back it; `enforce_limits` is now
+  `pub`. `save_clip` calls `ring.enforce_limits()` then
+  `ring.export_windowed(&path, cfg.replay_duration_secs)`; `SetReplayDuration` (IPC +
+  quick panel) calls `enforce_limits()` explicitly after `set_window`. A pinned bookmark
+  head still blocks eviction (by design) but the export is capped: live test pinned a
+  ~16 s buffer, shrank to the 10 s minimum (`MIN_REPLAY_SECS` clamps 4 s → 10 s!) and the
+  saved clip was 9.07 s. Unit test covers pinned + windowed export.
+- **Startup amber "Encoder warning · DXGI call failed: no duplication session".**
+  capture-engine left `duplication = None` when an ACCESS_LOST re-acquire failed, and
+  nothing ever re-acquired; both `capture()` and `capture_nv12()` now self-heal
+  (`if duplication.is_none() { acquire_duplication()? }`), ACCESS_LOST re-acquire
+  failures are swallowed (retry next tick, `Ok(None)`), and the daemon gates toasts with
+  `CaptureErrorGate`: `EncoderWarning` only after ≥ 3 s of continuous failure, exactly
+  once per streak, reset on any successful tick (unit-tested with explicit `Instant`s).
+- **Sliders snapping back (bug 3).** `Controls::Slider` keeps a local draft
+  (`draft`/`draftRef`) that wins over the `value` prop while pointer-dragging or
+  keyboard-tuning; commits on pointerup/pointercancel/lostpointercapture/arrow-keyup/blur;
+  after commit the draft is held until the server value echoes it (or 2.5 s) so the 1 Hz
+  Stats/Snapshot stream never pushes the thumb back. `NumberField` ignores remote updates
+  while focused and while a committed value is pending (Escape restores).
+- **Folder picker spinner stuck (bug 5).** Root cause: `useDaemon` kept only a single
+  `lastEvent` slot; when `Snapshot`/`Stats` arrived in the same React batch right after
+  `FolderPicked`, the intermediate event was dropped. `useDaemon` now appends every event
+  to an ordered feed (`events: {evt, seq}[]`, max 64) and views drain it with
+  `useEventFeed(events, cb)` (`ui/src/lib/events.ts`), which starts at the feed's current
+  tail on mount. Folder `Error{code:"folder_failed"}` also clears the pending state.
+- **Memory breakdown (bug 1 UI).** `DaemonStats.app_memory_bytes` (daemon working set via
+  `GetProcessMemoryInfo(GetCurrentProcess())`, `#[serde(default)]`, mirrored in
+  `ui/src/ipc.ts` and test literals); Home buffer card shows `App ≈ X MB + Replay buffer ≈
+  Y MB` with a calm note that the ring is not a leak. Live: app 173 MB (debug build),
+  buffer 17.6 MB after 16 s @ 12 Mbps.
+- **Fresh-install defaults (bug 7).** `default_clips_dir()` =
+  `%USERPROFILE%\Videos\Leapa` (used by `Config::default()` and the empty-path sanitizer;
+  old configs keep their `clips_dir`). `leapa-daemon` `main.rs` has
+  `#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]` so the release
+  daemon no longer spawns a console/conhost. (The old installed config on this box had
+  `clips_dir` pointing at `F:\Moved Clips…`; fresh installs now get Videos\Leapa.)
+- Released as **v1.0.1** (versions bumped in root `Cargo.toml`, `src-tauri/Cargo.toml`,
+  `tauri.conf.json`, `ui/package.json`). Installer artifacts: `Leapa_1.0.1_x64-setup.exe`
+  3.86 MB SHA-256 `5F586C3A2124623FABB20B4AF208075CF23EE2B83928D856C51B5C5BB6DDD9BB`;
+  `Leapa_1.0.1_x64_en-US.msi` 5.84 MB SHA-256
+  `954D1D58AFF684C674362BE907F2F2C25BBD3219137F56192E15581CC06929DE`.
+
 ## Slice workflow
 
 Each feature is a compiling, tested vertical slice:

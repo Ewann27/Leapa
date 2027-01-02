@@ -13,6 +13,18 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const MIN_REPLAY_SECS: u32 = 10;
 pub const MAX_REPLAY_SECS: u32 = 600;
 pub const DEFAULT_THEME_ID: &str = "obsidian-violet";
+
+/// Sensible default for 1080p60: 12 Mbps (about 135 MB for a 90 s window).
+pub const DEFAULT_BITRATE_KBPS: u32 = 12_000;
+
+/// Fresh-install clips folder: `%USERPROFILE%\Videos\Leapa` (never a random
+/// folder under the app config dir). Falls back to a relative folder only when
+/// the profile env var is missing.
+pub fn default_clips_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .map(|p| PathBuf::from(p).join("Videos").join("Leapa"))
+        .unwrap_or_else(|| PathBuf::from("leapa-clips"))
+}
 /// The four brand themes from assets/brand/Themes.dc.html.
 pub const THEME_IDS: [&str; 4] = [
     "obsidian-violet",
@@ -131,12 +143,12 @@ impl Default for Config {
             monitor: 0,
             resolution: None,
             fps: 30,
-            bitrate_kbps: 8_000,
+            bitrate_kbps: DEFAULT_BITRATE_KBPS,
             codec: VideoCodec::H264,
             gop_seconds: 2.0,
             buffer_mode: BufferMode::Ram,
             ram_cap_mb: 256,
-            clips_dir: PathBuf::from("leapa-clips"),
+            clips_dir: default_clips_dir(),
             temp_dir: PathBuf::from("leapa-tmp"),
             quota_gb: 20.0,
             mic_on: true,
@@ -212,7 +224,7 @@ impl Config {
             self.theme_id = DEFAULT_THEME_ID.to_string();
         }
         if self.clips_dir.as_os_str().is_empty() {
-            self.clips_dir = PathBuf::from("leapa-clips");
+            self.clips_dir = default_clips_dir();
         }
         if self.temp_dir.as_os_str().is_empty() {
             self.temp_dir = PathBuf::from("leapa-tmp");
@@ -263,6 +275,8 @@ mod tests {
         let back: Config = serde_json::from_str(&json).unwrap();
         assert_eq!(back, c);
         assert_eq!(c.replay_duration_secs, 30);
+        assert_eq!(c.bitrate_kbps, 12_000);
+        assert!(default_clips_dir().ends_with(r"Videos\Leapa"));
         assert_eq!(c.buffer_mode, BufferMode::Ram);
         assert_eq!(c.codec, VideoCodec::H264);
         assert_eq!(c.hotkeys.save_clip, "ctrl+alt+s");
