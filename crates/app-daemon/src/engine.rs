@@ -11,7 +11,7 @@
 //! `WDA_EXCLUDEFROMCAPTURE` and spawns zero WebView2 processes.
 
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -475,18 +475,20 @@ fn probe_clip(bytes: &[u8]) -> (u64, u32, u32, Vec<ClipAudioTrack>) {
     let mut duration_us = 0u64;
     let mut width = 0u32;
     let mut height = 0u32;
-    if let Ok(v) = replay_buffer::mp4::demux(bytes) {
+    // Index-only demux: parse the sample tables without copying sample payloads
+    // (a full demux would duplicate the whole clip in the heap).
+    if let Ok(v) = replay_buffer::mp4::demux_video_index(bytes) {
         let units: u64 = v.samples.iter().map(|s| s.duration as u64).sum();
         duration_us = (units as f64 / v.timescale.max(1) as f64 * 1e6) as u64;
         width = v.width as u32;
         height = v.height as u32;
     }
     let mut tracks = Vec::new();
-    if let Ok(audio) = replay_buffer::mp4::demux_audio_tracks(bytes) {
+    if let Ok(audio) = replay_buffer::mp4::demux_audio_index(bytes) {
         for (i, a) in audio.iter().enumerate() {
             let ts = a.timescale.max(1) as u64;
             let units: u64 = a.samples.iter().map(|s| s.duration as u64).sum();
-            let bytes_sum: u64 = a.samples.iter().map(|s| s.data.len() as u64).sum();
+            let bytes_sum: u64 = a.samples.iter().map(|s| s.size as u64).sum();
             let entry = &a.entry;
             // mp4a box header (8) + AudioSampleEntry v0: reserved[6] + dataref(2)
             // + reserved[8] => channelcount at 24, samplerate (16.16) at 32.
@@ -531,6 +533,22 @@ fn process_memory_bytes() -> u64 {
     }
 }
 
+/// Hand freed heap pages back to the OS after a save (Stage 1 post-save heap
+/// reclamation). MSVC CRT only; no-op elsewhere. Never call `EmptyWorkingSet`
+/// here: trimming the working set would soft-fault the capture/encode loop on
+/// its next frame.
+#[cfg(all(target_os = "windows", target_env = "msvc"))]
+fn heap_trim() {
+    unsafe extern "C" {
+        fn _heapmin() -> i32;
+    }
+    unsafe {
+        let _ = _heapmin();
+    }
+}
+#[cfg(not(all(target_os = "windows", target_env = "msvc")))]
+fn heap_trim() {}
+
 /// Suppress capture-error toasts during startup / transient DXGI re-acquire
 /// retries: only raise `EncoderWarning` after 3 s of continuous failure.
 struct CaptureErrorGate {
@@ -572,7 +590,7 @@ fn probe_clip_meta(bytes: &[u8]) -> ClipMetaLite {
 }
 /// Sorted video keyframe times (seconds) of a saved clip, for smart-trim.
 fn clip_keyframes(bytes: &[u8]) -> Vec<f64> {
-    let Ok(v) = replay_buffer::mp4::demux(bytes) else {
+    let Ok(v) = replay_buffer::mp4::demux_video_index(bytes) else {
         return Vec::new();
     };
     let ts = v.timescale.max(1) as f64;
@@ -983,9 +1001,54 @@ impl Runtime {
         // Save Clip always honours the configured replay window, even when a
         // bookmark pinned older segments or the window was just shrunk.
         self.ring.enforce_limits();
-        let stats = self
+        // Stage 1 reclamation: the export streams samples straight to disk, so
+        // the spike is bounded to metadata + scratch. Sample the working set
+        // every 5 ms around the save to log the real before/peak/after numbers.
+        let before_bytes = process_memory_bytes();
+        let peak_bytes = Arc::new(AtomicU64::new(before_bytes));
+        let stop_sampler = Arc::new(AtomicBool::new(false));
+        let sampler = {
+            let peak = Arc::clone(&peak_bytes);
+            let stop = Arc::clone(&stop_sampler);
+            std::thread::spawn(move || {
+                while !stop.load(Ordering::Relaxed) {
+                    peak.fetch_max(process_memory_bytes(), Ordering::Relaxed);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                peak.fetch_max(process_memory_bytes(), Ordering::Relaxed);
+            })
+        };
+        let save_t0 = Instant::now();
+        let export_res = self
             .ring
-            .export_windowed(&path, self.cfg.replay_duration_secs)?;
+            .export_windowed(&path, self.cfg.replay_duration_secs);
+        let save_ms = save_t0.elapsed().as_millis();
+        stop_sampler.store(true, Ordering::Relaxed);
+        let _ = sampler.join();
+        let stats = match export_res {
+            Ok(s) => s,
+            Err(e) => {
+                heap_trim();
+                return Err(e.into());
+            }
+        };
+        // Export metadata/buffers are dropped inside export_windowed; hand the
+        // freed heap pages back to the OS before we log the "after" figure.
+        heap_trim();
+        let peak = peak_bytes
+            .load(Ordering::Relaxed)
+            .max(before_bytes)
+            .max(process_memory_bytes());
+        let after_bytes = process_memory_bytes();
+        let saved_file_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        println!(
+            "save mem: before={:.1}MB peak={:.1}MB after={:.1}MB file={:.1}MB elapsed={}ms",
+            before_bytes as f64 / 1e6,
+            peak as f64 / 1e6,
+            after_bytes as f64 / 1e6,
+            saved_file_bytes as f64 / 1e6,
+            save_ms
+        );
         let dur_secs = ((stats.total_duration_us.max(0) as u64 + 500_000) / 1_000_000) as u32;
         println!(
             "  >>> SAVED {} ({} segments, {} frames, {:.2}s, audio_tracks={}, audio_frames={})",
@@ -1002,7 +1065,29 @@ impl Runtime {
         {
             let _ = chime::play_chime(wav);
         }
-        let size_bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let file_meta = std::fs::metadata(&path).ok();
+        let size_bytes = file_meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        // Seed the clip metadata cache from the export stats so the snapshot
+        // refresh below does not re-read and re-parse the freshly written file
+        // (that re-read was a ~90 MB post-save working-set spike).
+        let modified_ms = file_meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_millis())
+            .unwrap_or(unix_ms);
+        self.clip_cache.insert(
+            id.clone(),
+            (
+                modified_ms,
+                ClipMetaLite {
+                    duration_us: stats.total_duration_us.max(0) as u64,
+                    width: stats.width,
+                    height: stats.height,
+                    audio_tracks: stats.audio_tracks as u32,
+                },
+            ),
+        );
         let meta = ClipMetadata {
             id,
             created_unix_ms: unix_ms as i64,

@@ -14,6 +14,7 @@
 //! **No re-encoding** happens, so quality is preserved bit-for-bit.
 
 use std::collections::HashSet;
+use std::io::Write;
 
 use thiserror::Error;
 
@@ -23,6 +24,8 @@ pub enum Mp4Error {
     NotMp4,
     #[error("unsupported mp4 structure: {0}")]
     Unsupported(String),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 /// One access unit (video AU or audio frame) in its file-native form
@@ -59,6 +62,37 @@ pub struct AudioParams {
     pub samples: Vec<Sample>,
 }
 
+/// Metadata of one sample: byte range inside the source MP4 buffer plus timing
+/// and sync flag. No payload bytes are copied.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SampleRef {
+    pub offset: usize,
+    pub size: usize,
+    pub duration: u32,
+    pub is_sync: bool,
+}
+
+/// Zero-copy demux result for the video track of an MP4 buffer.
+#[derive(Debug, Clone)]
+pub struct VideoIndex {
+    pub timescale: u32,
+    pub width: u16,
+    pub height: u16,
+    pub entry_type: [u8; 4],
+    /// Codec config box (incl. header), copied from the (small) `stsd`.
+    pub avcc: Vec<u8>,
+    pub samples: Vec<SampleRef>,
+}
+
+/// Zero-copy demux result for one `mp4a` track of an MP4 buffer.
+#[derive(Debug, Clone)]
+pub struct AudioIndex {
+    pub timescale: u32,
+    /// Complete `mp4a` sample-entry box, copied from the (small) `stsd`.
+    pub entry: Vec<u8>,
+    pub samples: Vec<SampleRef>,
+}
+
 // --- little helpers -------------------------------------------------------
 
 fn be32(b: &[u8], off: usize) -> u32 {
@@ -83,15 +117,48 @@ fn fourcc(b: &[u8], off: usize) -> [u8; 4] {
     [b[off], b[off + 1], b[off + 2], b[off + 3]]
 }
 
+/// Parse an ISO-BMFF box header at `p`: returns `(payload_start, box_end, type)`.
+/// Handles 32-bit sizes, 64-bit `largesize` (`size == 1`) and size 0 ("to end").
+fn box_at(buf: &[u8], p: usize, end: usize) -> Option<(usize, usize, [u8; 4])> {
+    if p + 8 > end {
+        return None;
+    }
+    let size32 = be32(buf, p) as u64;
+    let ty = fourcc(buf, p + 4);
+    let (header, size) = if size32 == 1 {
+        if p + 16 > end {
+            return None;
+        }
+        (16usize, be64(buf, p + 8))
+    } else if size32 == 0 {
+        (8usize, (end - p) as u64)
+    } else {
+        (8usize, size32)
+    };
+    if size < header as u64 {
+        return None;
+    }
+    let box_end = p.checked_add(usize::try_from(size).ok()?)?;
+    if box_end > end {
+        return None;
+    }
+    Some((p + header, box_end, ty))
+}
+
 /// Scan a byte range for a box by type (works even mid-structure, e.g. finding
 /// `avcC` after the fixed VisualSampleEntry header). Returns (size_field_off, box_end).
 fn scan_box(buf: &[u8], start: usize, end: usize, ty: &[u8; 4]) -> Option<(usize, usize)> {
     let mut p = start;
     while p + 8 <= end {
         if &buf[p + 4..p + 8] == ty {
-            let size = be32(buf, p) as usize;
-            if size >= 8 && p + size <= end {
-                return Some((p, p + size));
+            let size32 = be32(buf, p) as u64;
+            let (header, size) = if size32 == 1 && p + 16 <= end {
+                (16u64, be64(buf, p + 8))
+            } else {
+                (8u64, size32)
+            };
+            if size >= header && size <= (end - p) as u64 {
+                return Some((p, p + size as usize));
             }
         }
         p += 1;
@@ -104,35 +171,28 @@ fn scan_box(buf: &[u8], start: usize, end: usize, ty: &[u8; 4]) -> Option<(usize
 fn find_box(buf: &[u8], start: usize, end: usize, ty: &[u8; 4]) -> Option<(usize, usize)> {
     let mut p = start;
     while p + 8 <= end {
-        let size = be32(buf, p) as usize;
-        let bt = fourcc(buf, p + 4);
-        if size < 8 || p + size > end {
-            break;
-        }
+        let (body_s, box_e, bt) = box_at(buf, p, end)?;
         if &bt == ty {
-            return Some((p + 8, p + size));
+            return Some((body_s, box_e));
         }
-        p += size;
+        p = box_e;
     }
     None
 }
 
 /// Direct child boxes of `buf[start..end]` whose type is `ty`; each returned
-/// range is the box body (after the 8-byte size+type header), matching
-/// [`find_box`].
+/// range is the box body, matching [`find_box`].
 fn find_boxes(buf: &[u8], start: usize, end: usize, ty: &[u8; 4]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
     let mut p = start;
     while p + 8 <= end {
-        let size = be32(buf, p) as usize;
-        let bt = fourcc(buf, p + 4);
-        if size < 8 || p + size > end {
+        let Some((body_s, box_e, bt)) = box_at(buf, p, end) else {
             break;
-        }
+        };
         if &bt == ty {
-            out.push((p + 8, p + size));
+            out.push((body_s, box_e));
         }
-        p += size;
+        p = box_e;
     }
     out
 }
@@ -284,6 +344,115 @@ fn read_sample_table(
     Ok(samples)
 }
 
+/// Like [`read_sample_table`] but returns [`SampleRef`] byte ranges instead of
+/// copying the sample payloads (zero-copy index for the streaming save path).
+fn read_sample_refs(
+    buf: &[u8],
+    stbl_s: usize,
+    stbl_e: usize,
+    mdat_e: usize,
+    use_stss: bool,
+) -> Result<Vec<SampleRef>, Mp4Error> {
+    // stsz -> sample sizes.
+    let (stsz_s, _stsz_e) = find_box(buf, stbl_s, stbl_e, b"stsz").ok_or(Mp4Error::NotMp4)?;
+    let uniform = be32(buf, stsz_s + 4);
+    let count = be32(buf, stsz_s + 8) as usize;
+    let mut sizes = Vec::with_capacity(count);
+    if uniform == 0 {
+        for i in 0..count {
+            sizes.push(be32(buf, stsz_s + 12 + i * 4) as usize);
+        }
+    } else {
+        sizes = vec![uniform as usize; count];
+    }
+
+    // stts -> per-sample durations.
+    let (stts_s, _stts_e) = find_box(buf, stbl_s, stbl_e, b"stts").ok_or(Mp4Error::NotMp4)?;
+    let n_entries = be32(buf, stts_s + 4) as usize;
+    let mut durations: Vec<u32> = Vec::with_capacity(count);
+    for e in 0..n_entries {
+        let c = be32(buf, stts_s + 8 + e * 8) as usize;
+        let d = be32(buf, stts_s + 8 + e * 8 + 4);
+        for _ in 0..c {
+            durations.push(d);
+        }
+    }
+
+    // stss -> sync sample indices (1-based). Absent => all sync.
+    let sync_set: HashSet<u32> = if use_stss {
+        match find_box(buf, stbl_s, stbl_e, b"stss") {
+            Some((s, _)) => {
+                let n = be32(buf, s + 4) as usize;
+                (0..n).map(|i| be32(buf, s + 8 + i * 4)).collect()
+            }
+            None => (1..=count as u32).collect(),
+        }
+    } else {
+        (1..=count as u32).collect()
+    };
+
+    // stco (32-bit) or co64 (64-bit) -> chunk file offsets.
+    let chunk_offsets: Vec<usize> =
+        if let Some((stco_s, _)) = find_box(buf, stbl_s, stbl_e, b"stco") {
+            let n_chunks = be32(buf, stco_s + 4) as usize;
+            (0..n_chunks)
+                .map(|i| be32(buf, stco_s + 8 + i * 4) as usize)
+                .collect()
+        } else if let Some((co64_s, _)) = find_box(buf, stbl_s, stbl_e, b"co64") {
+            let n_chunks = be32(buf, co64_s + 4) as usize;
+            (0..n_chunks)
+                .map(|i| be64(buf, co64_s + 8 + i * 8) as usize)
+                .collect()
+        } else {
+            return Err(Mp4Error::NotMp4);
+        };
+
+    // stsc -> (first_chunk, samples_per_chunk, sample_description_index).
+    let (stsc_s, _stsc_e) = find_box(buf, stbl_s, stbl_e, b"stsc").ok_or(Mp4Error::NotMp4)?;
+    let n_sc = be32(buf, stsc_s + 4) as usize;
+    let mut sc: Vec<(u32, u32)> = Vec::new();
+    for i in 0..n_sc {
+        let fc = be32(buf, stsc_s + 8 + i * 12);
+        let spc = be32(buf, stsc_s + 8 + i * 12 + 4);
+        sc.push((fc, spc));
+    }
+
+    // Build per-sample (offset,size,duration,sync).
+    let mut refs = Vec::with_capacity(count);
+    let mut sample_idx = 0usize; // 0-based
+    for (ci, &coff) in chunk_offsets.iter().enumerate() {
+        let chunk_no = ci as u32 + 1;
+        let spc = samples_per_chunk(&sc, chunk_no);
+        let mut off = coff;
+        for _ in 0..spc {
+            if sample_idx >= count {
+                break;
+            }
+            let size = sizes[sample_idx];
+            let end = off
+                .checked_add(size)
+                .ok_or_else(|| Mp4Error::Unsupported("sample offset overflow".into()))?;
+            if end > mdat_e {
+                return Err(Mp4Error::Unsupported("sample beyond mdat".into()));
+            }
+            refs.push(SampleRef {
+                offset: off,
+                size,
+                duration: durations.get(sample_idx).copied().unwrap_or(1),
+                is_sync: sync_set.contains(&(sample_idx as u32 + 1)),
+            });
+            off = end;
+            sample_idx += 1;
+        }
+    }
+    if sample_idx != count {
+        return Err(Mp4Error::Unsupported(format!(
+            "sample count mismatch: got {sample_idx} expected {count}"
+        )));
+    }
+    Ok(refs)
+}
+
 fn samples_per_chunk(sc: &[(u32, u32)], chunk: u32) -> u32 {
     let mut spc = sc.first().map(|x| x.1).unwrap_or(1);
     for &(fc, s) in sc {
@@ -401,6 +570,94 @@ pub fn demux_audio(buf: &[u8]) -> Result<AudioParams, Mp4Error> {
         .ok_or_else(|| Mp4Error::Unsupported("no audio track".into()))
 }
 
+/// Zero-copy variant of [`demux`]: returns the video track metadata plus
+/// per-sample byte ranges into `buf` (no payload copies).
+pub fn demux_video_index(buf: &[u8]) -> Result<VideoIndex, Mp4Error> {
+    let ((moov_s, moov_e), mdat_e) = locate(buf)?;
+    let traks = find_boxes(buf, moov_s, moov_e, b"trak");
+    if traks.is_empty() {
+        return Err(Mp4Error::NotMp4);
+    }
+    let mut chosen: Option<TrakInfo> = None;
+    for &(ts, te) in &traks {
+        let info = trak_info(buf, ts, te)?;
+        if &info.handler == b"vide" {
+            chosen = Some(info);
+            break;
+        }
+    }
+    let info = match chosen {
+        Some(i) => i,
+        None => {
+            let (ts, te) = traks[0];
+            trak_info(buf, ts, te)?
+        }
+    };
+    let (stbl_s, stbl_e) = track_stbl(buf, &info)?;
+    let (stsd_s, stsd_e) = find_box(buf, stbl_s, stbl_e, b"stsd").ok_or(Mp4Error::NotMp4)?;
+    let entry_types: [&[u8; 4]; 5] = [b"avc1", b"avc3", b"h264", b"hvc1", b"hev1"];
+    let mut found = None;
+    let mut entry_type = *b"avc1";
+    for t in entry_types {
+        if let Some(e) = scan_box(buf, stsd_s, stsd_e, t) {
+            found = Some(e);
+            entry_type = *t;
+            break;
+        }
+    }
+    let entry = found.ok_or_else(|| Mp4Error::Unsupported("no sample entry".into()))?;
+    let entry_body = entry.0 + 8;
+    let width = be16(buf, entry_body + 24);
+    let height = be16(buf, entry_body + 26);
+    let (avcc_off, avcc_end) = scan_box(buf, entry_body, entry.1, b"avcC")
+        .or_else(|| scan_box(buf, entry_body, entry.1, b"hvcC"))
+        .ok_or_else(|| Mp4Error::Unsupported("no codec config".into()))?;
+    let avcc = buf[avcc_off..avcc_end].to_vec();
+    let samples = read_sample_refs(buf, stbl_s, stbl_e, mdat_e, true)?;
+    Ok(VideoIndex {
+        timescale: info.timescale,
+        width,
+        height,
+        entry_type,
+        avcc,
+        samples,
+    })
+}
+
+/// Zero-copy variant of [`demux_audio_tracks`]: per `soun` track, metadata plus
+/// per-sample byte ranges into `buf`.
+pub fn demux_audio_index(buf: &[u8]) -> Result<Vec<AudioIndex>, Mp4Error> {
+    let ((moov_s, moov_e), mdat_e) = locate(buf)?;
+    let mut out = Vec::new();
+    for (ts, te) in find_boxes(buf, moov_s, moov_e, b"trak") {
+        let info = trak_info(buf, ts, te)?;
+        if &info.handler != b"soun" {
+            continue;
+        }
+        let (stbl_s, stbl_e) = track_stbl(buf, &info)?;
+        let (stsd_s, stsd_e) = find_box(buf, stbl_s, stbl_e, b"stsd").ok_or(Mp4Error::NotMp4)?;
+        let entry_count = be32(buf, stsd_s + 4) as usize;
+        if entry_count == 0 || stsd_s + 12 > stsd_e {
+            return Err(Mp4Error::Unsupported("empty audio stsd".into()));
+        }
+        let esz = be32(buf, stsd_s + 8) as usize;
+        if esz < 8 || stsd_s + 8 + esz > stsd_e {
+            return Err(Mp4Error::Unsupported("bad audio sample entry".into()));
+        }
+        let entry = buf[stsd_s + 8..stsd_s + 8 + esz].to_vec();
+        let samples = read_sample_refs(buf, stbl_s, stbl_e, mdat_e, false)?;
+        out.push(AudioIndex {
+            timescale: info.timescale,
+            entry,
+            samples,
+        });
+    }
+    if out.is_empty() {
+        return Err(Mp4Error::Unsupported("no audio track".into()));
+    }
+    Ok(out)
+}
+
 // --- mux ------------------------------------------------------------------
 
 fn push_u32(v: &mut Vec<u8>, x: u32) {
@@ -449,13 +706,13 @@ fn stts_box(samples: &[Sample]) -> Vec<u8> {
     fullbox(b"stts", 0, 0, &body)
 }
 
-/// `stsz` fullbox for a sample list.
-fn stsz_box(samples: &[Sample]) -> Vec<u8> {
+/// `stsz` fullbox from per-sample sizes.
+fn stsz_box(sizes: &[u32]) -> Vec<u8> {
     let mut body = Vec::new();
     push_u32(&mut body, 0); // uniform=0
-    push_u32(&mut body, samples.len() as u32);
-    for s in samples {
-        push_u32(&mut body, s.data.len() as u32);
+    push_u32(&mut body, sizes.len() as u32);
+    for &sz in sizes {
+        push_u32(&mut body, sz);
     }
     fullbox(b"stsz", 0, 0, &body)
 }
@@ -470,12 +727,17 @@ fn single_chunk_stsc(n_samples: usize) -> Vec<u8> {
     fullbox(b"stsc", 0, 0, &body)
 }
 
-/// `stco` fullbox with one chunk offset.
-fn single_chunk_stco(offset: usize) -> Vec<u8> {
+/// `stco` (32-bit) or `co64` (64-bit, for files > 4 GiB) fullbox with one chunk offset.
+fn single_chunk_stco(offset: u64, use_co64: bool) -> Vec<u8> {
     let mut body = Vec::new();
     push_u32(&mut body, 1);
-    push_u32(&mut body, offset as u32);
-    fullbox(b"stco", 0, 0, &body)
+    if use_co64 {
+        body.extend_from_slice(&offset.to_be_bytes());
+        fullbox(b"co64", 0, 0, &body)
+    } else {
+        push_u32(&mut body, offset as u32);
+        fullbox(b"stco", 0, 0, &body)
+    }
 }
 
 fn dinf_box() -> Vec<u8> {
@@ -488,7 +750,13 @@ fn dinf_box() -> Vec<u8> {
 }
 
 /// Build the `trak` box for the video track (track_id = 1).
-fn video_trak_box(params: &VideoParams, movie_ts: u32, mdat_data_off: usize) -> Vec<u8> {
+fn video_trak_box(
+    params: &VideoParams,
+    sizes: &[u32],
+    movie_ts: u32,
+    mdat_data_off: u64,
+    use_co64: bool,
+) -> Vec<u8> {
     let ts = params.timescale.max(1);
     let total_dur: u64 = params.samples.iter().map(|s| s.duration as u64).sum();
 
@@ -539,9 +807,9 @@ fn video_trak_box(params: &VideoParams, movie_ts: u32, mdat_data_off: usize) -> 
         fullbox(b"stss", 0, 0, &b)
     };
 
-    let stsz = stsz_box(&params.samples);
+    let stsz = stsz_box(sizes);
     let stsc = single_chunk_stsc(params.samples.len());
-    let stco = single_chunk_stco(mdat_data_off);
+    let stco = single_chunk_stco(mdat_data_off, use_co64);
 
     let mut stbl: Vec<u8> = Vec::new();
     stbl.extend_from_slice(&stsd);
@@ -620,9 +888,11 @@ fn video_trak_box(params: &VideoParams, movie_ts: u32, mdat_data_off: usize) -> 
 /// sample entry (`mp4a` + `esds`) is copied verbatim from `params.entry`.
 fn audio_trak_box(
     params: &AudioParams,
+    sizes: &[u32],
     track_id: u32,
     movie_ts: u32,
-    mdat_data_off: usize,
+    mdat_data_off: u64,
+    use_co64: bool,
 ) -> Vec<u8> {
     let ts = params.timescale.max(1);
     let total_dur: u64 = params.samples.iter().map(|s| s.duration as u64).sum();
@@ -635,9 +905,9 @@ fn audio_trak_box(
     stsd.extend_from_slice(&params.entry); // verbatim mp4a box (size+type+esds)
     let stsd = fullbox(b"stsd", 0, 0, &stsd);
     let stts = stts_box(&params.samples);
-    let stsz = stsz_box(&params.samples);
+    let stsz = stsz_box(sizes);
     let stsc = single_chunk_stsc(params.samples.len());
-    let stco = single_chunk_stco(mdat_data_off);
+    let stco = single_chunk_stco(mdat_data_off, use_co64);
     let mut stbl: Vec<u8> = Vec::new();
     stbl.extend_from_slice(&stsd);
     stbl.extend_from_slice(&stts);
@@ -707,59 +977,190 @@ fn audio_trak_box(
     box_of(b"trak", &b)
 }
 
-/// Remux one video track (and zero or more `mp4a` audio tracks) into one
-/// continuous, playable, **faststart** MP4 (`ftyp` -> `moov` -> `mdat`).
+// --- streaming mux ---------------------------------------------------------
+
+/// Random-access metadata + streaming payload access for one track.
 ///
-/// Layout inside `mdat`: all video samples first, then each audio track's
-/// samples contiguously; every track's `stco` points at its own chunk. Empty
-/// audio tracks are skipped. Track ids: video = 1, audio = 2, 3, ...
-pub fn mux_multitrack(video: &VideoParams, audio: &[AudioParams]) -> Vec<u8> {
+/// Implementations must not copy the whole track into memory: `write_sample`
+/// streams one sample at a time into the writer.
+pub trait SampleSource {
+    fn sample_count(&self) -> usize;
+    fn duration(&self, i: usize) -> u32;
+    fn size(&self, i: usize) -> usize;
+    fn is_sync(&self, i: usize) -> bool;
+    fn write_sample(&self, i: usize, out: &mut dyn Write) -> std::io::Result<()>;
+}
+
+/// In-memory `[Sample]` adapter (used by [`mux_multitrack_to_writer`]).
+pub struct SliceSamples<'a>(pub &'a [Sample]);
+
+impl SampleSource for SliceSamples<'_> {
+    fn sample_count(&self) -> usize {
+        self.0.len()
+    }
+    fn duration(&self, i: usize) -> u32 {
+        self.0[i].duration
+    }
+    fn size(&self, i: usize) -> usize {
+        self.0[i].data.len()
+    }
+    fn is_sync(&self, i: usize) -> bool {
+        self.0[i].is_sync
+    }
+    fn write_sample(&self, i: usize, out: &mut dyn Write) -> std::io::Result<()> {
+        out.write_all(&self.0[i].data)
+    }
+}
+
+/// Video track metadata for the streaming muxer.
+pub struct StreamVideo<'a> {
+    pub timescale: u32,
+    pub width: u16,
+    pub height: u16,
+    pub entry_type: [u8; 4],
+    pub avcc: &'a [u8],
+    pub samples: &'a dyn SampleSource,
+}
+
+/// Audio track metadata for the streaming muxer.
+pub struct StreamAudio<'a> {
+    pub timescale: u32,
+    pub entry: &'a [u8],
+    pub samples: &'a dyn SampleSource,
+}
+
+/// What [`write_multitrack_stream`] produced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct WriteStats {
+    pub bytes_written: u64,
+    pub mdat_payload_bytes: u64,
+    pub video_samples: usize,
+    /// Total audio samples across emitted (non-empty) audio tracks.
+    pub audio_samples: usize,
+    /// True when `co64` + 64-bit `largesize` `mdat` header were used.
+    pub uses_co64: bool,
+}
+
+/// Pass-1 metadata of one track (sizes / durations / sync flags; no payload).
+struct TrackIndex {
+    sizes: Vec<u32>,
+    durations: Vec<u32>,
+    is_sync: Vec<bool>,
+    payload_bytes: u64,
+}
+
+impl TrackIndex {
+    fn build(src: &dyn SampleSource) -> Self {
+        let n = src.sample_count();
+        let mut sizes = Vec::with_capacity(n);
+        let mut durations = Vec::with_capacity(n);
+        let mut is_sync = Vec::with_capacity(n);
+        let mut payload = 0u64;
+        for i in 0..n {
+            let sz = src.size(i);
+            sizes.push(sz as u32);
+            durations.push(src.duration(i));
+            is_sync.push(src.is_sync(i));
+            payload += sz as u64;
+        }
+        Self {
+            sizes,
+            durations,
+            is_sync,
+            payload_bytes: payload,
+        }
+    }
+    /// Metadata-only `Sample` list (empty payload) so `stts` / `stss` builders
+    /// can be reused unchanged; `stsz` is fed from `sizes`.
+    fn meta_samples(&self) -> Vec<Sample> {
+        self.durations
+            .iter()
+            .zip(self.is_sync.iter())
+            .map(|(&duration, &is_sync)| Sample {
+                data: Vec::new(),
+                duration,
+                is_sync,
+            })
+            .collect()
+    }
+}
+
+const FTYP_BYTES: &[u8] = b"isomiso2avc1mp41";
+
+fn ftyp_box() -> Vec<u8> {
+    let mut body = Vec::new();
+    body.extend_from_slice(b"isom");
+    push_u32(&mut body, 0x200);
+    body.extend_from_slice(FTYP_BYTES);
+    box_of(b"ftyp", &body)
+}
+
+fn write_multitrack_stream_inner<W: Write>(
+    out: &mut W,
+    video: &StreamVideo<'_>,
+    audio: &[StreamAudio<'_>],
+    force64: bool,
+) -> Result<WriteStats, Mp4Error> {
     let ts = video.timescale.max(1);
-    let video_dur: u64 = video.samples.iter().map(|s| s.duration as u64).sum();
 
-    // mdat payload + per-track base offsets.
-    let mut mdat_data: Vec<u8> = Vec::new();
-    for s in &video.samples {
-        mdat_data.extend_from_slice(&s.data);
+    // ---- Pass 1: metadata only (no payload bytes copied) -------------------
+    let v_idx = TrackIndex::build(video.samples);
+    let emitted_audio: Vec<&StreamAudio<'_>> = audio
+        .iter()
+        .filter(|a| a.samples.sample_count() > 0)
+        .collect();
+    let a_idx: Vec<TrackIndex> = emitted_audio
+        .iter()
+        .map(|a| TrackIndex::build(a.samples))
+        .collect();
+    let mut audio_bases: Vec<u64> = Vec::with_capacity(a_idx.len());
+    let mut payload_total = v_idx.payload_bytes;
+    for idx in &a_idx {
+        audio_bases.push(payload_total);
+        payload_total = payload_total
+            .checked_add(idx.payload_bytes)
+            .ok_or_else(|| Mp4Error::Unsupported("mdat size overflow".into()))?;
     }
-    let mut audio_bases: Vec<usize> = Vec::new();
-    let mut emitted_audio: Vec<&AudioParams> = Vec::new();
-    for a in audio {
-        if a.samples.is_empty() {
-            continue; // never emit an empty audio trak
-        }
-        audio_bases.push(mdat_data.len());
-        for s in &a.samples {
-            mdat_data.extend_from_slice(&s.data);
-        }
-        emitted_audio.push(a);
-    }
-    let mdat = box_of(b"mdat", &mdat_data);
+    let video_dur: u64 = v_idx.durations.iter().map(|&d| d as u64).sum();
 
-    // ftyp
-    let mut ftyp_body = Vec::new();
-    ftyp_body.extend_from_slice(b"isom");
-    push_u32(&mut ftyp_body, 0x200);
-    ftyp_body.extend_from_slice(b"isomiso2avc1mp41");
-    let ftyp = box_of(b"ftyp", &ftyp_body);
+    let v_meta = VideoParams {
+        timescale: ts,
+        width: video.width,
+        height: video.height,
+        entry_type: video.entry_type,
+        avcc: video.avcc.to_vec(),
+        samples: v_idx.meta_samples(),
+    };
+    let a_meta: Vec<AudioParams> = emitted_audio
+        .iter()
+        .zip(a_idx.iter())
+        .map(|(a, idx)| AudioParams {
+            timescale: a.timescale.max(1),
+            entry: a.entry.to_vec(),
+            samples: idx.meta_samples(),
+        })
+        .collect();
 
-    // Build `moov` as a function of the final mdat-data offset so every stco is
-    // correct. All stco entries are fixed 4-byte values, so moov's length is
-    // identical regardless of the offset - build once to measure, rebuild with
-    // the real offset.
-    let build_moov = |mdat_off: usize| -> Vec<u8> {
+    let ftyp = ftyp_box();
+    let build_moov = |mdat_off: u64, use_co64: bool| -> Vec<u8> {
         let mut traks: Vec<u8> = Vec::new();
-        traks.extend_from_slice(&video_trak_box(video, ts, mdat_off));
-        for (i, a) in emitted_audio.iter().enumerate() {
+        traks.extend_from_slice(&video_trak_box(
+            &v_meta,
+            &v_idx.sizes,
+            ts,
+            mdat_off,
+            use_co64,
+        ));
+        for (i, a) in a_meta.iter().enumerate() {
             traks.extend_from_slice(&audio_trak_box(
                 a,
+                &a_idx[i].sizes,
                 2 + i as u32,
                 ts,
                 mdat_off + audio_bases[i],
+                use_co64,
             ));
         }
-
-        // --- moov ---
         let mut mvhd = Vec::new();
         push_u32(&mut mvhd, 0);
         push_u32(&mut mvhd, 0);
@@ -782,21 +1183,125 @@ pub fn mux_multitrack(video: &VideoParams, audio: &[AudioParams]) -> Vec<u8> {
         box_of(b"moov", &b)
     };
 
-    let moov_probe = build_moov(0);
-    let mdat_data_off = ftyp.len() + moov_probe.len() + 8;
-    let moov = build_moov(mdat_data_off);
+    // 64-bit `co64` + `largesize` mdat only when the payload / offsets can
+    // exceed 32 bits (or when forced by tests).
+    let mut use64 = force64 || payload_total >= 0x8000_0000;
+    let mut probe = build_moov(0, use64);
+    let mut mdat_data_off = ftyp.len() as u64 + probe.len() as u64 + if use64 { 16 } else { 8 };
+    if !use64 && mdat_data_off + payload_total > u32::MAX as u64 {
+        use64 = true;
+        probe = build_moov(0, use64);
+        mdat_data_off = ftyp.len() as u64 + probe.len() as u64 + 16;
+    }
+    let moov = build_moov(mdat_data_off, use64);
     debug_assert_eq!(
         moov.len(),
-        moov_probe.len(),
-        "moov size must not depend on stco values"
+        probe.len(),
+        "moov size must not depend on stco/co64 values"
     );
 
-    // faststart: moov BEFORE mdat.
-    let mut file = Vec::new();
-    file.extend_from_slice(&ftyp);
-    file.extend_from_slice(&moov);
-    file.extend_from_slice(&mdat);
-    file
+    // ---- Pass 2: stream ftyp -> moov -> mdat header -> samples --------------
+    let mut written: u64 = 0;
+    out.write_all(&ftyp)?;
+    written += ftyp.len() as u64;
+    out.write_all(&moov)?;
+    written += moov.len() as u64;
+    if use64 {
+        let mut hdr = [0u8; 16];
+        hdr[..4].copy_from_slice(&1u32.to_be_bytes());
+        hdr[4..8].copy_from_slice(b"mdat");
+        hdr[8..16].copy_from_slice(&(16u64 + payload_total).to_be_bytes());
+        out.write_all(&hdr)?;
+        written += 16;
+    } else {
+        let mut hdr = [0u8; 8];
+        hdr[..4].copy_from_slice(&((8u64 + payload_total) as u32).to_be_bytes());
+        hdr[4..8].copy_from_slice(b"mdat");
+        out.write_all(&hdr)?;
+        written += 8;
+    }
+
+    let mut payload_written: u64 = 0;
+    for i in 0..video.samples.sample_count() {
+        video.samples.write_sample(i, out)?;
+        payload_written += video.samples.size(i) as u64;
+    }
+    let mut audio_samples = 0usize;
+    for a in &emitted_audio {
+        for i in 0..a.samples.sample_count() {
+            a.samples.write_sample(i, out)?;
+            payload_written += a.samples.size(i) as u64;
+        }
+        audio_samples += a.samples.sample_count();
+    }
+    debug_assert_eq!(payload_written, payload_total);
+    out.flush()?;
+    written += payload_written;
+
+    Ok(WriteStats {
+        bytes_written: written,
+        mdat_payload_bytes: payload_total,
+        video_samples: video.samples.sample_count(),
+        audio_samples,
+        uses_co64: use64,
+    })
+}
+
+/// Stream one video track + zero or more audio tracks into a **faststart** MP4
+/// (`ftyp` -> `moov` -> `mdat`) without ever materialising the `mdat` payload
+/// in memory. Layout matches [`mux_multitrack`] byte for byte: all video samples
+/// first, then each non-empty audio track contiguously; track ids: video = 1,
+/// audio = 2, 3, ...
+pub fn write_multitrack_stream<W: Write>(
+    out: &mut W,
+    video: &StreamVideo<'_>,
+    audio: &[StreamAudio<'_>],
+) -> Result<WriteStats, Mp4Error> {
+    write_multitrack_stream_inner(out, video, audio, false)
+}
+
+/// Streaming muxer for already-demuxed in-memory params. Writes directly to
+/// `writer` (no `mdat` Vec is built).
+pub fn mux_multitrack_to_writer<W: Write>(
+    writer: &mut W,
+    video: &VideoParams,
+    audio: &[AudioParams],
+) -> Result<WriteStats, Mp4Error> {
+    let v_src = SliceSamples(&video.samples);
+    let v = StreamVideo {
+        timescale: video.timescale.max(1),
+        width: video.width,
+        height: video.height,
+        entry_type: video.entry_type,
+        avcc: &video.avcc,
+        samples: &v_src,
+    };
+    let a_src: Vec<SliceSamples<'_>> = audio.iter().map(|a| SliceSamples(&a.samples)).collect();
+    let a: Vec<StreamAudio<'_>> = audio
+        .iter()
+        .zip(a_src.iter())
+        .map(|(meta, src)| StreamAudio {
+            timescale: meta.timescale.max(1),
+            entry: &meta.entry,
+            samples: src,
+        })
+        .collect();
+    write_multitrack_stream(writer, &v, &a)
+}
+
+/// Remux one video track (and zero or more `mp4a` audio tracks) into one
+/// continuous, playable, **faststart** MP4 (`ftyp` -> `moov` -> `mdat`).
+///
+/// Layout inside `mdat`: all video samples first, then each audio track's
+/// samples contiguously; every track's `stco` points at its own chunk. Empty
+/// audio tracks are skipped. Track ids: video = 1, audio = 2, 3, ...
+///
+/// Convenience wrapper around [`mux_multitrack_to_writer`] collecting into a
+/// `Vec<u8>`; the ring save path uses the streaming writer directly.
+pub fn mux_multitrack(video: &VideoParams, audio: &[AudioParams]) -> Vec<u8> {
+    let mut out = Vec::new();
+    mux_multitrack_to_writer(&mut out, video, audio).expect("writing to a Vec cannot fail");
+    out
 }
 
 /// Remux a single video track into one continuous, playable, **faststart** MP4
@@ -964,5 +1469,110 @@ mod tests {
                 .iter()
                 .all(|s| s.duration == 1024 && s.is_sync)
         );
+    }
+
+    #[test]
+    fn streaming_mux_matches_in_memory_bytes_and_roundtrips() {
+        let mut video = sample_params(60);
+        // Non-uniform durations exercise stts run encoding.
+        video.samples[0].duration = 2;
+        let a0 = audio_params(1, 94);
+        let a1 = audio_params(2, 40);
+        let legacy = mux_multitrack(&video, &[a0.clone(), a1.clone()]);
+
+        let mut streamed = Vec::new();
+        let stats = mux_multitrack_to_writer(&mut streamed, &video, &[a0.clone(), a1.clone()])
+            .expect("streaming mux into Vec");
+        assert_eq!(streamed, legacy, "streaming output must be byte-identical");
+        assert_eq!(stats.video_samples, 60);
+        assert_eq!(stats.audio_samples, 94 + 40);
+        assert!(!stats.uses_co64);
+        assert_eq!(stats.bytes_written as usize, streamed.len());
+        let payload: u64 = video
+            .samples
+            .iter()
+            .map(|s| s.data.len() as u64)
+            .sum::<u64>()
+            + a0.samples.iter().map(|s| s.data.len() as u64).sum::<u64>()
+            + a1.samples.iter().map(|s| s.data.len() as u64).sum::<u64>();
+        assert_eq!(stats.mdat_payload_bytes, payload);
+
+        // File is still a valid faststart MP4 with both audio tracks intact.
+        let txt = String::from_utf8_lossy(&streamed);
+        assert!(txt.find("moov").unwrap() < txt.find("mdat").unwrap());
+        let v = demux(&streamed).unwrap();
+        assert_eq!(v, video);
+        let tracks = demux_audio_tracks(&streamed).unwrap();
+        assert_eq!(tracks, vec![a0, a1]);
+    }
+
+    #[test]
+    fn streaming_mux_64bit_mode_uses_co64_and_largesize_mdat() {
+        let video = sample_params(45);
+        let a0 = audio_params(1, 30);
+        let v_src = SliceSamples(&video.samples);
+        let a_src = SliceSamples(&a0.samples);
+        let v = StreamVideo {
+            timescale: video.timescale,
+            width: video.width,
+            height: video.height,
+            entry_type: video.entry_type,
+            avcc: &video.avcc,
+            samples: &v_src,
+        };
+        let a = [StreamAudio {
+            timescale: a0.timescale,
+            entry: &a0.entry,
+            samples: &a_src,
+        }];
+        let mut bytes = Vec::new();
+        let stats = write_multitrack_stream_inner(&mut bytes, &v, &a, true).unwrap();
+        assert!(stats.uses_co64);
+        let has = |needle: &[u8; 4]| bytes.windows(4).any(|w| w == needle);
+        assert!(has(b"co64"), "64-bit chunk offset table");
+        assert!(!has(b"stco"), "no 32-bit stco in 64-bit mode");
+        // mdat header: size==1 marker followed by 'mdat' and a 64-bit largesize.
+        let mpos = bytes.windows(4).position(|w| w == b"mdat").unwrap();
+        assert_eq!(&bytes[mpos - 4..mpos], &[0, 0, 0, 1]);
+        let largesize = be64(&bytes, mpos + 4);
+        assert_eq!(
+            largesize as usize,
+            bytes.len() - (mpos - 4),
+            "largesize covers header + payload"
+        );
+        assert_eq!(largesize - 16, stats.mdat_payload_bytes);
+        // Still re-demuxable by our reader (co64 + largesize aware).
+        let vd = demux(&bytes).unwrap();
+        assert_eq!(vd, video);
+        let tracks = demux_audio_tracks(&bytes).unwrap();
+        assert_eq!(tracks, vec![a0]);
+    }
+
+    #[test]
+    fn index_demuxers_are_zero_copy_and_match_full_demux() {
+        let video = sample_params(60);
+        let a0 = audio_params(1, 94);
+        let bytes = mux_multitrack(&video, std::slice::from_ref(&a0));
+        let idx = demux_video_index(&bytes).unwrap();
+        assert_eq!(idx.timescale, video.timescale);
+        assert_eq!((idx.width, idx.height), (video.width, video.height));
+        assert_eq!(idx.entry_type, video.entry_type);
+        assert_eq!(idx.avcc, video.avcc);
+        assert_eq!(idx.samples.len(), video.samples.len());
+        for (r, s) in idx.samples.iter().zip(video.samples.iter()) {
+            assert_eq!(&bytes[r.offset..r.offset + r.size], s.data.as_slice());
+            assert_eq!(r.size, s.data.len());
+            assert_eq!(r.duration, s.duration);
+            assert_eq!(r.is_sync, s.is_sync);
+        }
+        let aidx = demux_audio_index(&bytes).unwrap();
+        assert_eq!(aidx.len(), 1);
+        assert_eq!(aidx[0].entry, a0.entry);
+        assert_eq!(aidx[0].timescale, a0.timescale);
+        assert_eq!(aidx[0].samples.len(), a0.samples.len());
+        for (r, s) in aidx[0].samples.iter().zip(a0.samples.iter()) {
+            assert_eq!(&bytes[r.offset..r.offset + r.size], s.data.as_slice());
+            assert_eq!(r.duration, s.duration);
+        }
     }
 }

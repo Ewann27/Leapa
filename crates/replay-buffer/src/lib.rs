@@ -13,11 +13,14 @@
 
 pub mod mp4;
 
+use std::cell::RefCell;
 use std::collections::{HashSet, VecDeque};
+use std::fs::File;
+use std::io::{BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use core_types::BufferMode;
-use mp4::{AudioParams, Sample, VideoParams, demux, demux_audio_tracks, mux_multitrack};
+use mp4::{AudioParams, Sample, VideoParams, demux, demux_audio_tracks};
 
 #[derive(Debug, thiserror::Error)]
 pub enum BufferError {
@@ -115,6 +118,9 @@ pub struct ExportStats {
     pub audio_tracks: usize,
     /// Total audio frames (AAC access units) across all tracks.
     pub audio_samples: usize,
+    /// Video frame width / height (from the first exported segment's `stsd`).
+    pub width: u32,
+    pub height: u32,
 }
 
 pub struct ReplayRing {
@@ -125,6 +131,344 @@ pub struct ReplayRing {
     next_start_us: i64,
     ram_bytes: usize,
     pinned: HashSet<u64>,
+}
+
+// --- streaming save path (Stage 1: single-pass export) ----------------------
+
+/// One ring segment's bytes: RAM is borrowed straight from the ring (no copy);
+/// Disk is read on demand per sample.
+enum PieceBuf<'a> {
+    Ram(&'a [u8]),
+    Disk(PathBuf),
+}
+
+struct RingPiece<'a> {
+    buf: PieceBuf<'a>,
+    samples: Vec<mp4::SampleRef>,
+}
+
+#[derive(Default)]
+struct ScratchReader {
+    piece: usize,
+    file: Option<File>,
+    buf: Vec<u8>,
+}
+
+/// [`mp4::SampleSource`] over the segments of one ring track. Holds only
+/// metadata (per-sample ranges + rescaled durations); payload bytes are
+/// streamed straight from the RAM segments or read piece-wise from disk files.
+struct RingTrackSource<'a> {
+    pieces: Vec<RingPiece<'a>>,
+    /// Global sample index -> (piece index, local sample index).
+    map: Vec<(u32, u32)>,
+    durations: Vec<u32>,
+    sizes: Vec<u32>,
+    syncs: Vec<bool>,
+    scratch: RefCell<ScratchReader>,
+}
+
+impl RingTrackSource<'_> {
+    /// Release the reusable disk read buffer so it does not linger after a save.
+    fn release_scratch(&self) {
+        let mut s = self.scratch.borrow_mut();
+        s.file = None;
+        s.buf.clear();
+        s.buf.shrink_to_fit();
+    }
+}
+
+impl mp4::SampleSource for RingTrackSource<'_> {
+    fn sample_count(&self) -> usize {
+        self.map.len()
+    }
+    fn duration(&self, i: usize) -> u32 {
+        self.durations[i]
+    }
+    fn size(&self, i: usize) -> usize {
+        self.sizes[i] as usize
+    }
+    fn is_sync(&self, i: usize) -> bool {
+        self.syncs[i]
+    }
+    fn write_sample(&self, i: usize, out: &mut dyn Write) -> std::io::Result<()> {
+        let (pi, li) = self.map[i];
+        let piece = &self.pieces[pi as usize];
+        let r = piece.samples[li as usize];
+        match &piece.buf {
+            PieceBuf::Ram(bytes) => out.write_all(&bytes[r.offset..r.offset + r.size]),
+            PieceBuf::Disk(path) => {
+                let mut scr = self.scratch.borrow_mut();
+                if scr.file.is_none() || scr.piece != pi as usize {
+                    scr.file = Some(File::open(path)?);
+                    scr.piece = pi as usize;
+                }
+                let ScratchReader { file, buf, .. } = &mut *scr;
+                let f = file.as_mut().expect("file opened above");
+                f.seek(SeekFrom::Start(r.offset as u64))?;
+                buf.resize(r.size, 0);
+                f.read_exact(&mut buf[..r.size])?;
+                out.write_all(&buf[..r.size])
+            }
+        }
+    }
+}
+
+/// Copy-freely collect the ring's video segments from `start_idx` on.
+impl ReplayRing {
+    fn build_video_source(
+        &self,
+        start_idx: usize,
+    ) -> Result<(RingVideoMeta, RingTrackSource<'_>), BufferError> {
+        let mut pieces: Vec<RingPiece<'_>> = Vec::new();
+        let mut map: Vec<(u32, u32)> = Vec::new();
+        let mut durations: Vec<u32> = Vec::new();
+        let mut sizes: Vec<u32> = Vec::new();
+        let mut syncs: Vec<bool> = Vec::new();
+        let mut meta: Option<RingVideoMeta> = None;
+        let mut common = 1u32;
+        for seg in self.segments.iter().skip(start_idx) {
+            let (buf, index) = match &seg.data {
+                SegmentData::Ram(bytes) => {
+                    let idx = mp4::demux_video_index(bytes)?;
+                    (PieceBuf::Ram(bytes.as_slice()), idx)
+                }
+                SegmentData::Disk(path) => {
+                    // Read one segment at a time just to parse its tiny index,
+                    // then drop the bytes before reading the next segment.
+                    let bytes = std::fs::read(path)?;
+                    let idx = mp4::demux_video_index(&bytes)?;
+                    (PieceBuf::Disk(path.clone()), idx)
+                }
+            };
+            let scale = index.timescale.max(1);
+            if meta.is_none() {
+                common = scale;
+                meta = Some(RingVideoMeta {
+                    timescale: scale,
+                    width: index.width,
+                    height: index.height,
+                    entry_type: index.entry_type,
+                    avcc: index.avcc,
+                });
+            }
+            let pi = pieces.len() as u32;
+            for (li, r) in index.samples.iter().enumerate() {
+                map.push((pi, li as u32));
+                durations.push(((r.duration as u64 * common as u64) / scale as u64).max(1) as u32);
+                sizes.push(r.size as u32);
+                syncs.push(r.is_sync);
+            }
+            pieces.push(RingPiece {
+                buf,
+                samples: index.samples,
+            });
+        }
+        let meta = meta.ok_or(BufferError::Empty)?;
+        Ok((
+            meta,
+            RingTrackSource {
+                pieces,
+                map,
+                durations,
+                sizes,
+                syncs,
+                scratch: RefCell::new(ScratchReader::default()),
+            },
+        ))
+    }
+
+    fn build_audio_sources(
+        &self,
+        start_idx: usize,
+    ) -> Result<Vec<(Vec<u8>, u32, RingTrackSource<'_>)>, BufferError> {
+        let n_tracks = self.segments[start_idx].audio.len();
+        if n_tracks == 0 {
+            return Ok(Vec::new());
+        }
+        for seg in self.segments.iter().skip(start_idx) {
+            if seg.audio.len() != n_tracks {
+                return Err(BufferError::TrackMismatch {
+                    expected: n_tracks,
+                    got: seg.audio.len(),
+                });
+            }
+        }
+        let mut tracks = Vec::with_capacity(n_tracks);
+        for k in 0..n_tracks {
+            let mut pieces: Vec<RingPiece<'_>> = Vec::new();
+            let mut map: Vec<(u32, u32)> = Vec::new();
+            let mut durations: Vec<u32> = Vec::new();
+            let mut sizes: Vec<u32> = Vec::new();
+            let mut syncs: Vec<bool> = Vec::new();
+            let mut entry: Option<Vec<u8>> = None;
+            let mut common = 1u32;
+            for seg in self.segments.iter().skip(start_idx) {
+                let (buf, index) = match &seg.audio[k] {
+                    SegmentData::Ram(bytes) => {
+                        let mut idxs = mp4::demux_audio_index(bytes)?.into_iter();
+                        let idx = idxs.next().ok_or_else(|| {
+                            BufferError::Mp4(mp4::Mp4Error::Unsupported(
+                                "audio sidecar has no soun track".into(),
+                            ))
+                        })?;
+                        (PieceBuf::Ram(bytes.as_slice()), idx)
+                    }
+                    SegmentData::Disk(path) => {
+                        let bytes = std::fs::read(path)?;
+                        let mut idxs = mp4::demux_audio_index(&bytes)?.into_iter();
+                        let idx = idxs.next().ok_or_else(|| {
+                            BufferError::Mp4(mp4::Mp4Error::Unsupported(
+                                "audio sidecar has no soun track".into(),
+                            ))
+                        })?;
+                        (PieceBuf::Disk(path.clone()), idx)
+                    }
+                };
+                match &entry {
+                    None => {
+                        common = index.timescale.max(1);
+                        entry = Some(index.entry.clone());
+                    }
+                    Some(e) if e != &index.entry => {
+                        return Err(BufferError::Mp4(mp4::Mp4Error::Unsupported(format!(
+                            "audio track {k}: mp4a/esds entry changes across segments"
+                        ))));
+                    }
+                    _ => {}
+                }
+                let scale = index.timescale.max(1);
+                let pi = pieces.len() as u32;
+                for (li, r) in index.samples.iter().enumerate() {
+                    map.push((pi, li as u32));
+                    durations
+                        .push(((r.duration as u64 * common as u64) / scale as u64).max(1) as u32);
+                    sizes.push(r.size as u32);
+                    syncs.push(r.is_sync);
+                }
+                pieces.push(RingPiece {
+                    buf,
+                    samples: index.samples,
+                });
+            }
+            tracks.push((
+                entry.unwrap_or_default(),
+                common.max(1),
+                RingTrackSource {
+                    pieces,
+                    map,
+                    durations,
+                    sizes,
+                    syncs,
+                    scratch: RefCell::new(ScratchReader::default()),
+                },
+            ));
+        }
+        Ok(tracks)
+    }
+
+    /// Stream the ring window `[start_idx..]` straight into a faststart MP4 at
+    /// `out_path` (single pass in memory; RAM segments are written in place and
+    /// disk segments read sample-by-sample). Writes a sibling `.tmp` first and
+    /// renames it into place, so a partial file is never visible to the UI.
+    fn export_range(&self, start_idx: usize, out_path: &Path) -> Result<ExportStats, BufferError> {
+        if self.segments.is_empty() || start_idx >= self.segments.len() {
+            return Err(BufferError::Empty);
+        }
+        let (vmeta, v_src) = self.build_video_source(start_idx)?;
+        let audio_tracks = self.build_audio_sources(start_idx)?;
+
+        // Statistics derived from the metadata (identical to the old merge path).
+        let video_dur_units: u64 = v_src.durations.iter().map(|&d| d as u64).sum();
+        let total_samples = v_src.map.len();
+        let keyframes = v_src.syncs.iter().filter(|&&s| s).count();
+        let total_duration_us =
+            (video_dur_units * 1_000_000 / vmeta.timescale.max(1) as u64) as i64;
+        let audio_tracks_meta = audio_tracks
+            .iter()
+            .filter(|(_, _, src)| !src.map.is_empty())
+            .count();
+        let audio_samples: usize = audio_tracks.iter().map(|(_, _, src)| src.map.len()).sum();
+        let video_width = vmeta.width as u32;
+        let video_height = vmeta.height as u32;
+
+        let v = mp4::StreamVideo {
+            timescale: vmeta.timescale,
+            width: vmeta.width,
+            height: vmeta.height,
+            entry_type: vmeta.entry_type,
+            avcc: &vmeta.avcc,
+            samples: &v_src,
+        };
+        let a: Vec<mp4::StreamAudio<'_>> = audio_tracks
+            .iter()
+            .map(|(entry, ts, src)| mp4::StreamAudio {
+                timescale: *ts,
+                entry,
+                samples: src,
+            })
+            .collect();
+
+        if let Some(parent) = out_path.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent)?;
+        }
+        let mut tmp_os = out_path.as_os_str().to_owned();
+        tmp_os.push(".tmp");
+        let tmp = PathBuf::from(tmp_os);
+
+        let file = File::create(&tmp)?;
+        let mut writer = BufWriter::with_capacity(256 * 1024, file);
+        let stats = match mp4::write_multitrack_stream(&mut writer, &v, &a) {
+            Ok(s) => s,
+            Err(e) => {
+                drop(writer);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e.into());
+            }
+        };
+        if let Err(e) = writer.flush() {
+            drop(writer);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        drop(writer);
+
+        // Explicitly drop transient metadata + scratch buffers before rename so
+        // the heap can be reclaimed right after Save Clip returns.
+        v_src.release_scratch();
+        for (_, _, src) in &audio_tracks {
+            src.release_scratch();
+        }
+        drop(a);
+        drop(audio_tracks);
+        drop(v_src);
+        drop(vmeta);
+        let _ = stats.video_samples;
+
+        if let Err(e) = std::fs::rename(&tmp, out_path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e.into());
+        }
+        Ok(ExportStats {
+            segments: self.segments.len() - start_idx,
+            total_samples,
+            keyframes,
+            total_duration_us,
+            audio_tracks: audio_tracks_meta,
+            audio_samples,
+            width: video_width,
+            height: video_height,
+        })
+    }
+}
+
+struct RingVideoMeta {
+    timescale: u32,
+    width: u16,
+    height: u16,
+    entry_type: [u8; 4],
+    avcc: Vec<u8>,
 }
 
 impl ReplayRing {
@@ -392,30 +736,6 @@ impl ReplayRing {
         start
     }
 
-    fn export_range(&self, start_idx: usize, out_path: &Path) -> Result<ExportStats, BufferError> {
-        let params = self.merge_from(start_idx)?;
-        let audio = self.merge_audio_from(start_idx)?;
-        let bytes = mux_multitrack(&params, &audio);
-        if let Some(parent) = out_path.parent() {
-            std::fs::create_dir_all(parent)?;
-        }
-        std::fs::write(out_path, &bytes)?;
-        Ok(ExportStats {
-            segments: self.segments.len() - start_idx,
-            total_samples: params.samples.len(),
-            keyframes: params.samples.iter().filter(|s| s.is_sync).count(),
-            total_duration_us: (params
-                .samples
-                .iter()
-                .map(|s| s.duration as i64)
-                .sum::<i64>()
-                * 1_000_000)
-                / params.timescale.max(1) as i64,
-            audio_tracks: audio.len(),
-            audio_samples: audio.iter().map(|a| a.samples.len()).sum(),
-        })
-    }
-
     /// Demux + merge all segments into one continuous [`VideoParams`] (pure core of
     /// [`ReplayRing::export`]). Rescales per-segment durations onto a common
     /// timescale and asserts no frame gap at boundaries.
@@ -538,6 +858,7 @@ pub fn segments_for_window(window_seconds: u32, gop_seconds: f32) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mp4::mux_multitrack;
 
     fn seg_bytes(dur: u32) -> Vec<u8> {
         // Build a tiny valid MP4 via the muxer so the ring can demux it.
@@ -853,6 +1174,100 @@ mod tests {
         );
         // Window is 2 s, so pushing the 5th second evicts the oldest again.
         assert_eq!(ring.len(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn streaming_export_matches_in_memory_merge_bytes() {
+        let dir = std::env::temp_dir().join("leapa_ring_stream_ram_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ring = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Ram,
+            window_seconds: 600,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: dir.clone(),
+        });
+        for seq in 0..2u8 {
+            ring.push_multitrack(
+                seg_bytes(30),
+                vec![audio_sidecar(1, 2, seq), audio_sidecar(2, 1, seq)],
+                1_000_000,
+            )
+            .unwrap();
+        }
+        let merged_v = ring.merge().unwrap();
+        let merged_a = ring.merge_audio().unwrap();
+        let expected = mux_multitrack(&merged_v, &merged_a);
+
+        let out = dir.join("leapa_stream_ram.mp4");
+        let stats = ring.export(&out).unwrap();
+        assert_eq!(stats.segments, 2);
+        assert_eq!(stats.total_samples, 60);
+        assert_eq!(stats.keyframes, 2);
+        assert_eq!(stats.audio_tracks, 2);
+        assert_eq!(stats.audio_samples, 6);
+        assert_eq!(stats.total_duration_us, 2_000_000);
+
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(
+            bytes, expected,
+            "streaming export must be byte-identical to the in-memory mux"
+        );
+        let mut tmp_os = out.as_os_str().to_owned();
+        tmp_os.push(".tmp");
+        assert!(
+            !PathBuf::from(tmp_os).exists(),
+            "no .tmp leftovers after rename"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_mode_streaming_export_matches_in_memory_and_leaves_no_tmp() {
+        let dir = std::env::temp_dir().join("leapa_ring_stream_disk_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut ring = ReplayRing::new(BufferConfig {
+            mode: BufferMode::Disk,
+            window_seconds: 600,
+            max_bytes: usize::MAX,
+            hybrid_ram_cap_bytes: usize::MAX,
+            disk_dir: dir.clone(),
+        });
+        for seq in 0..3u8 {
+            ring.push_multitrack(
+                seg_bytes(30),
+                vec![audio_sidecar(1, 2, seq), audio_sidecar(2, 1, seq)],
+                1_000_000,
+            )
+            .unwrap();
+        }
+        let merged_v = ring.merge().unwrap();
+        let merged_a = ring.merge_audio().unwrap();
+        let expected = mux_multitrack(&merged_v, &merged_a);
+
+        let out = dir.join("nested").join("leapa_stream_disk.mp4");
+        let stats = ring.export(&out).unwrap();
+        assert_eq!(stats.segments, 3);
+        assert_eq!(stats.total_samples, 90);
+        assert_eq!(stats.keyframes, 3);
+        assert_eq!(stats.audio_tracks, 2);
+        assert_eq!(stats.audio_samples, 9);
+        let bytes = std::fs::read(&out).unwrap();
+        assert_eq!(
+            bytes, expected,
+            "disk-segment streaming export must match the in-memory mux"
+        );
+        // Re-demux the streamed file to be sure the faststart layout is valid.
+        let v = demux(&bytes).unwrap();
+        assert_eq!(v.samples.len(), 90);
+        assert_eq!(demux_audio_tracks(&bytes).unwrap().len(), 2);
+        let mut tmp_os = out.as_os_str().to_owned();
+        tmp_os.push(".tmp");
+        assert!(
+            !PathBuf::from(tmp_os).exists(),
+            "no .tmp leftovers after rename"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
